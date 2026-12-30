@@ -1,0 +1,10 @@
+set(asr_libs "${CMAKE_CURRENT_LIST_DIR}/../../../../libs/arm64-v8a")
+add_library(scribe_sherpa SHARED IMPORTED)
+set_target_properties(scribe_sherpa PROPERTIES
+    IMPORTED_LOCATION "${asr_libs}/libsherpa-onnx-c-api.so")
+add_library(scribe_asr STATIC engine.cpp cues.cpp)
+set_target_properties(scribe_asr PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_compile_features(scribe_asr PUBLIC cxx_std_17)
+target_compile_options(scribe_asr PRIVATE -fexceptions)
+target_include_directories(scribe_asr PUBLIC "${CMAKE_CURRENT_LIST_DIR}/.." "${CMAKE_CURRENT_LIST_DIR}/include")
+target_link_libraries(scribe_asr PUBLIC scribe_sherpa)
