@@ -4,6 +4,7 @@ import argparse, html, re
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = ROOT / "entry/src/main/resources/rawfile/privacy.txt"
+WEBSITE = ROOT / "docs/privacy-policy.html"
 
 
 def render():
@@ -47,8 +48,11 @@ if __name__ == "__main__":
     if args.check:
         if TARGET.read_bytes() != text.encode("utf-8"):
             raise SystemExit("Refresh privacy.txt first")
+        if not WEBSITE.exists() or WEBSITE.read_bytes() != website(text).encode("utf-8"):
+            raise SystemExit("Refresh docs/privacy-policy.html first")
     else:
         TARGET.write_bytes(text.encode("utf-8"))
+        WEBSITE.write_bytes(website(text).encode("utf-8"))
     if args.html:
         with args.html.open("x", encoding="utf-8", newline="\n") as page:
             page.write(website(text))

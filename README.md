@@ -8,12 +8,23 @@
 
 ## 0.2.0 · 内置中英双模型，模型从 GitHub 本地导入
 
-本版是未签名、未提交应用市场的公开测试构建。**安装包内置 SenseVoiceSmall 与 Parakeet V2，只随包分发这两款模型**：
+本版源码可构建为**应用市场候选版**与 **GitHub 独立版**。**安装包内置 SenseVoiceSmall 与 Parakeet V2，只随包分发这两款模型**：
 
 - **SenseVoiceSmall**：中文、粤语和中英混合识别。
 - **Parakeet V2**：英语识别。
 - 「智能选择」先用 SenseVoiceSmall 分段，再对疑似纯英文的片段用 Parakeet V2 复识；手动指定语言或模型仍然可用。
-- 不再接入 AppGallery Kit 市场下载、按需模块或隐私托管服务；应用不申请联网权限，不自动下载模型。
+- GitHub 独立版不接入 AppGallery Kit 市场下载、按需模块或隐私托管服务；应用市场候选版只接入标准隐私托管/协议服务，不接入市场模型下载。两版都不申请联网权限，不自动下载模型。
+
+### 应用市场候选版与 GitHub 独立版
+
+| 项目 | 应用市场候选版 | GitHub 独立版 |
+| --- | --- | --- |
+| 隐私政策、用户协议 | 使用华为协议服务托管的协议；应用内按钮通过系统打开当前托管链接 | 随包携带本地隐私政策和用户协议文本，离线查看 |
+| 首次启动 | 由华为系统展示标准化隐私声明与用户协议弹窗并记录选择；应用不自建弹窗 | 不接入 AppGallery 托管弹窗 |
+| 构建方式 | `scripts/build.ps1 -HostedPrivacy`，不包含本地协议文件 | 默认 `scripts/build.ps1`，包含 `privacy.txt`、`agreement.txt` |
+| 分发 | 在 AppGallery Connect 关联协议、签名并提交审核 | GitHub Releases 手动下载后签名安装 |
+
+华为托管弹窗只在关联了协议的版本通过邀请测试或正式上架后由系统展示，侧载调试包不会出现；应用市场版应用内也不会回退显示本地协议草稿。协议文本见[最终用户协议及服务政策](AGREEMENT.md)与[隐私政策](PRIVACY.md)。
 
 其他模型 **不在安装包内，也不通过应用市场下载**。应用内「打开 GitHub 下载更多模型」会用系统浏览器打开本仓库的 Releases 页面，由你自行下载 ZIP、解压后从本地导入：
 
@@ -62,13 +73,22 @@ $assets = 'D:\ScribeAssets020'
 python -B scripts/prepare.py $assets
 python -B scripts/notices.py --check
 python -B scripts/privacy.py --check
+python -B scripts/agreement.py --check
 & 'C:/Program Files/Huawei/DevEco Studio/tools/node/node.exe' scripts/test.mjs
 ./scripts/build.ps1 -Stage 'D:\ScribeBuild020' -Init -Mode release
 ```
 
 `prepare.py` 只用本地文件，校验 HAP 与 FFmpeg 材料后，从 HAP 中取出内置的 SenseVoiceSmall、Parakeet V2、两份 ARM64 推理库，并从 FFmpeg 重链接材料取回四个静态库和源码包；不执行 HAP，不联网。输出是一个未签名 HAP，位于暂存目录的 `entry/build/default/outputs/default/`。
 
-要发布到华为应用市场，需要从冻结源码用 DevEco Studio 26 的正式上传流程构建并签名；仅将本 HAP 改文件名或补签旧评估包不成立。应用不再需要多模块 APP 或市场按需打包。
+要构建使用华为托管协议的应用市场候选版，使用一个**新的**暂存目录并加 `-HostedPrivacy`：
+
+```powershell
+./scripts/build.ps1 -Stage 'D:\ScribeBuild020AppGallery' -Init -Mode release -HostedPrivacy
+```
+
+构建脚本会替换为托管版 `Privacy.ets`、删除暂存包内的 `privacy.txt` 和 `agreement.txt`，并在暂存目录写入模式标记；同一暂存目录不能混用两种模式。应用市场候选版的隐私入口调用 `privacyManager.getAppPrivacyMgmtInfo()` 取得系统托管的隐私声明和用户协议链接，再通过系统打开；首次启动的隐私声明与用户协议弹窗由华为系统负责，应用不自行实现。
+
+发布到华为应用市场前，还需要在 AppGallery Connect 的版本信息中关联已完成的隐私政策与用户协议，并用 DevEco Studio 26 的正式上传流程构建、签名和提交。仅将 HAP 改文件名或补签旧评估包不成立。应用不再需要多模块 APP 或市场按需打包。
 
 ### 2. 可选：从上游归档重封模型
 
@@ -76,12 +96,14 @@ python -B scripts/privacy.py --check
 
 ### 3. 测试与真机验证
 
-- `scripts/test.mjs` 用 DevEco 自带 Node 24 执行 14 组回归，覆盖布局、任务恢复、字幕回听、模型路由（内置 V2 + SenseVoice 自动中英分段、旧 Base 兼容）、模型安装/移除、本地模型包选择和导出。文件选择器、市场等外部接口使用内存适配器；测试通过不代表所有设备均已验收。
+- `scripts/test.mjs` 用 DevEco 自带 Node 24 执行 15 组回归，覆盖布局、任务恢复、字幕回听、模型路由（内置 V2 + SenseVoice 自动中英分段、旧 Base 兼容）、模型安装/移除、本地模型包选择、导出，以及双构建的协议文件与托管入口。文件选择器、市场等外部接口使用内存适配器；测试通过不代表所有设备均已验收。
+- `python -B scripts/privacy.py --check`、`python -B scripts/agreement.py --check`、`python -B scripts/notices.py --check` 校验应用内文本与公开法律页面是否同步。
 - **2026-12-31 真机自测**：MatePad Edge（QXS-W00，HarmonyOS 7.0.0.130，API 26，ARM64），旧 0.1.9 调试版同签名增量升级到 0.2.0，原数据保留。使用公开样本（THCHS-30 中文 15.925 秒、LibriSpeech 英文 17.28 秒）：
   - 9 项媒体/音轨预览检查全部通过，无音轨 MP4 被拒绝；
   - 智能组合 `bilingual-v2` 中文 55/55 字正确，英文 48 词仅 1 处大小写/拼写差异（`travellers` 对 `travelers`）；SenseVoiceSmall 单独英文准确率较低，Parakeet V2 与组合的英文结果一致；
   - 中文轨返回 5 条字幕、英文轨 9 条字幕，全部 `coarse=0`，无运行错误；
   - 「打开 GitHub 下载更多模型」在真机上正常拉起系统浏览器并打开本仓库 Releases。
+- **2026-12-31 上架改造验证**：15 组回归和三项文本校验通过。独立调试包同签名覆盖安装后 `firstInstallTime` 未变，在 MatePad Edge 上可展开“隐私政策”和“用户协议及服务政策”；托管候选包编译成功，HAP 内不含 `privacy.txt`、`agreement.txt`，侧载调试包按钮变为“（通过系统打开）”，未启用协议托管时显示重试提示。系统首启弹窗和托管链接需在 AGC 关联协议后的邀请测试或正式版本中验证；侧载调试包不会出现该系统弹窗。
 - 本次没有在 PC/2in1 真机或 ARM64 电脑上重复 0.2.0 验证；0.1.x 的电脑证据来自 x86_64 模拟器。模型安装修复、系统保存框、真实密码学或生产密钥签名仍需在正式候选上复核。
 
 ## 模型与依赖许可
@@ -94,11 +116,14 @@ python -B scripts/privacy.py --check
 
 ## 隐私
 
-转写、回听、校对、导出和模型推理均在本机完成。应用不申请联网权限，不接入广告、行为分析或崩溃统计服务。浏览 GitHub 下载模型由系统浏览器处理；应用不会收到你的浏览数据，也不会上传音视频或字幕。详见 [PRIVACY.md](PRIVACY.md)（应用内可离线查看）。
+转写、回听、校对、导出和模型推理均在本机完成。两版都不申请联网权限，不接入广告、行为分析或崩溃统计服务。浏览 GitHub 下载模型由系统浏览器处理；应用不会收到你的浏览数据，也不会上传音视频或字幕。
+
+- **应用市场候选版**：隐私声明与用户协议由华为协议服务托管，应用内通过系统打开当前托管链接，首次启动由系统弹窗展示并记录选择。
+- **GitHub 独立版**：应用内离线查看随包的[隐私政策](PRIVACY.md)与[最终用户协议及服务政策](AGREEMENT.md)。
 
 ## 版本记录
 
-- **0.2.0（100011）**：内置模型改为 SenseVoiceSmall + Parakeet V2；移除 AppGallery Kit 市场下载、按需模块与托管隐私代码；其他模型改由 GitHub Releases 提供并本地导入；新增应用内 GitHub 模型入口；版本与使用说明同步更新。
+- **0.2.0（100011）**：内置模型改为 SenseVoiceSmall + Parakeet V2；移除 AppGallery Kit 市场下载与按需模块；GitHub 独立版改由 GitHub Releases 提供可选模型并本地导入，应用内新增 GitHub 模型入口；应用市场候选版接入华为托管隐私声明与用户协议，首次启动由系统弹窗；两版分别使用托管协议与本地协议文本。
 - **0.1.7**：公开的未签 ARM64 平板构建，仅内置 Whisper Base + SenseVoice。旧版下载仍保留在 [v0.1.7 Release](https://github.com/qiorz/Scribe-HarmonyOS/releases/tag/v0.1.7)。
 
 ## 许可

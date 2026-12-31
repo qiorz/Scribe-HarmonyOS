@@ -484,3 +484,33 @@ console.log("PASS sandbox storage, unchanged snapshots, linked paths, partial fa
   assert.equal(m.deletionBlock({installed:['sensevoice','small'],items:[]}, 'small'), '')
   console.log('PASS model catalog: built-in SenseVoice/Parakeet V2, optional imports and removal guards')
 }
+
+// Legal documents and privacy hosting modes.
+{
+  const raw = p => readFileSync(resolve(root, p), 'utf8')
+  const local = raw('entry/src/main/ets/core/Privacy.ets')
+  const hosted = raw('scripts/hosted/HostedPrivacy.ets')
+  const build = raw('scripts/build.ps1')
+  const agreement = raw('entry/src/main/resources/rawfile/agreement.txt')
+  const privacy = raw('entry/src/main/resources/rawfile/privacy.txt')
+  assert.match(local, /agreement\.txt/)
+  assert.doesNotMatch(local, /privacyManager/)
+  assert.match(privacy, /隐私政策/)
+  assert.match(privacy, /不将你的音视频、字幕或转写任务上传/)
+  assert.match(agreement, /最终用户协议及服务政策/)
+  assert.match(agreement, /系统展示标准化的隐私声明与用户协议弹窗/)
+  assert.match(agreement, /GitHub Releases/)
+  assert.match(agreement, /MIT License/)
+  assert.match(hosted, /privacyManager\.getAppPrivacyMgmtInfo\(\)/)
+  assert.match(hosted, /AppPrivacyMgmtType\.FULL_MODE/)
+  assert.match(hosted, /PRIVACY_STATEMENT_LINK/)
+  assert.match(hosted, /USER_AGREEMENT_LINK/)
+  assert.match(hosted, /ctx\.openLink\(target\)/)
+  assert.doesNotMatch(hosted, /getRawFileContent|privacy\.txt|agreement\.txt/)
+  assert.match(build, /HostedPrivacy/)
+  assert.match(build, /HostedPrivacy\.ets/)
+  assert.match(build, /agreement\.txt/)
+  assert.match(build, /privacy\.txt/)
+  assert.ok(!existsSync(resolve(root, 'entry/src/main/resources/rawfile/usage.txt')))
+  console.log('PASS legal documents: local EULA + privacy, hosted privacyManager links, dual build modes')
+}
