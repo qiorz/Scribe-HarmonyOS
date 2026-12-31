@@ -9,6 +9,9 @@
 #include <fstream>
 #include <mutex>
 #include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <stdio.h>
 
 namespace scribe {
 namespace fs = std::filesystem;
@@ -46,15 +49,96 @@ void readBlock(int fd, uint8_t *p, size_t len, int64_t offset) {
         p+=n; offset+=n; len-=n;
     }
 }
-bool installed(const fs::path &root, const Pack &pack) {
-    fs::path dir=root/pack.kind; std::string digest;
+// The fast list is for UI discovery only. An explicit install also checks all bytes.
+bool directory(const fs::path& path) {
+    std::error_code ec;
+    return fs::is_directory(fs::symlink_status(path,ec));
+}
+bool regular(const fs::path& path) {
+    std::error_code ec;
+    return fs::is_regular_file(fs::symlink_status(path,ec));
+}
+bool installed(const fs::path& root, const Pack& pack) {
+    const auto dir=root/pack.kind;
+    if(!directory(root) || !directory(dir) || !regular(dir/"ready")) return false;
+    std::string digest;
     std::ifstream(dir/"ready") >> digest;
-    if (digest!=pack.checksum) return false;
-    for (const auto &item:pack.parts) {
+    if(digest!=pack.checksum) return false;
+    for(const auto& item:pack.parts) {
+        const auto file=dir/item.name;
         std::error_code ec;
-        if(fs::file_size(dir/item.name,ec)!=static_cast<uintmax_t>(item.size) || ec) return false;
+        if(!directory(file.parent_path()) || !regular(file) ||
+           fs::file_size(file,ec)!=static_cast<uintmax_t>(item.size) || ec) return false;
     }
     return true;
+}
+
+// Never reuse a stale output stream or discard unrecognized files on a retry.
+bool ownedDirectory(const fs::path& dir, const Pack& pack) {
+    if(fs::symlink_status(dir).type()==fs::file_type::not_found) return false;
+    if(!directory(dir)) throw std::runtime_error("模型目录异常，已保留原文件");
+    for(const auto& entry:fs::recursive_directory_iterator(dir)) {
+        const auto relative=entry.path().lexically_relative(dir);
+        const auto status=entry.symlink_status();
+        if(relative=="tokenizer" && fs::is_directory(status)) continue;
+        bool known=relative=="ready";
+        for(const auto& part:pack.parts) if(relative==part.name) { known=true; break; }
+        if(!known || !fs::is_regular_file(status))
+            throw std::runtime_error("模型目录含未知内容，已保留原文件");
+    }
+    return true;
+}
+
+struct File {
+    int fd;
+    explicit File(const fs::path& path, int flags) : fd(open(path.c_str(),flags|O_CLOEXEC|O_NOFOLLOW,0600)) {
+        if(fd<0) throw std::runtime_error("无法打开模型组件，请检查存储空间");
+    }
+    File(const File&)=delete;
+    File& operator=(const File&)=delete;
+    ~File() { if(fd>=0) close(fd); }
+    void append(const uint8_t* data, size_t len) {
+        while(len) {
+            const auto n=write(fd,data,len);
+            if(n<0 && errno==EINTR) continue;
+            if(n<=0) throw std::runtime_error("无法写入模型，请检查存储空间");
+            data+=n; len-=n;
+        }
+    }
+    void finish() {
+        while(fsync(fd)<0) {
+            if(errno!=EINTR) throw std::runtime_error("模型写入未完成，请检查存储空间");
+        }
+        const int result=close(fd); fd=-1;
+        if(result) throw std::runtime_error("模型写入不完整");
+    }
+};
+
+bool matchesContent(const fs::path& dir, const Pack& pack, std::vector<uint8_t>& data) {
+    Digest digest;
+    for(const auto& part:pack.parts) {
+        File file(dir/part.name,O_RDONLY);
+        struct stat st{};
+        if(fstat(file.fd,&st)) throw std::runtime_error("无法检查模型组件");
+        if(!S_ISREG(st.st_mode) || st.st_size!=part.size) return false;
+        for(int64_t pos=0;pos<part.size;) {
+            const auto n=std::min<int64_t>(part.size-pos,data.size());
+            readBlock(file.fd,data.data(),n,pos); digest.feed(data.data(),n);
+            pos+=n;
+        }
+    }
+    return digest.finish()==pack.checksum;
+}
+// Keep unexpected entries, including ones discovered while unwinding an error.
+void discardStage(const fs::path& tmp, const Pack& pack) {
+    if(!ownedDirectory(tmp,pack)) return;
+    for(const auto& part:pack.parts) fs::remove(tmp/part.name);
+    fs::remove(tmp/"ready");
+    fs::remove(tmp/"tokenizer");
+    fs::remove(tmp);
+}
+void tryDiscardStage(const fs::path& tmp, const Pack& pack) noexcept {
+    try { discardStage(tmp,pack); } catch(...) { /* Leave it for a later retry. */ }
 }
 } // namespace
 std::vector<std::string> models(const std::string &root) {
@@ -83,26 +167,43 @@ std::string install(const std::string &root, int fd, int64_t offset, int64_t len
     const auto &pack=*found;
     const fs::path dir=fs::path(root)/pack.kind, tmp=fs::path(root)/(std::string(pack.kind)+".loading");
     // Only catalog-owned filenames are ever written, never input filenames.
-    fs::create_directories(tmp/"tokenizer");
+    if(fs::symlink_status(root).type()==fs::file_type::not_found) fs::create_directories(root);
+    if(!directory(root)) throw std::runtime_error("模型根目录异常");
+    discardStage(tmp,pack);
+    if(!fs::create_directory(tmp)) throw std::runtime_error("无法创建模型暂存目录");
     try {
+        fs::create_directory(tmp/"tokenizer");
         Digest d; std::vector<uint8_t> data(1<<20);
-        for (auto &part:pack.parts) {
-            std::ofstream out(tmp/part.name,std::ios::binary|std::ios::trunc);
+        for(const auto& part:pack.parts) {
+            File out(tmp/part.name,O_WRONLY|O_CREAT|O_EXCL);
             for(int64_t left=part.size;left>0;) {
-                auto take=std::min<int64_t>(left,data.size());
+                const auto take=std::min<int64_t>(left,data.size());
                 readBlock(fd,data.data(),take,offset); d.feed(data.data(),take);
-                out.write(reinterpret_cast<char*>(data.data()),take);
-                if(!out) throw std::runtime_error("无法写入模型，请检查存储空间");
+                out.append(data.data(),take);
                 left-=take; offset+=take;
             }
-            out.close(); if(!out) throw std::runtime_error("模型写入不完整");
+            out.finish();
         }
         if(d.finish()!=pack.checksum) throw std::runtime_error("模型 SHA-256 校验失败，未安装");
-        std::ofstream ready(tmp/"ready"); ready<<pack.checksum; ready.close();
-        if(!ready) throw std::runtime_error("无法提交模型");
-        if(installed(root,pack)) fs::remove_all(tmp);
-        else { fs::remove_all(dir); fs::rename(tmp,dir); }
-    } catch(...) { std::error_code ec; fs::remove_all(tmp,ec); throw; }
+        if(!matchesContent(tmp,pack,data)) throw std::runtime_error("模型写入后校验失败，未安装");
+        File ready(tmp/"ready",O_WRONLY|O_CREAT|O_EXCL);
+        ready.append(reinterpret_cast<const uint8_t*>(pack.checksum),std::strlen(pack.checksum));
+        ready.finish();
+        std::string marker;
+        if(!(std::ifstream(tmp/"ready") >> marker) || marker!=pack.checksum)
+            throw std::runtime_error("模型标记写入失败");
+
+        // Publish only a verified tree. If exchange is unsupported, keep the old copy.
+        if(!ownedDirectory(dir,pack)) {
+            if(renameat2(AT_FDCWD,tmp.c_str(),AT_FDCWD,dir.c_str(),RENAME_NOREPLACE))
+                throw std::runtime_error("无法提交新模型");
+        } else if(!installed(root,pack) || !matchesContent(dir,pack,data)) {
+            if(renameat2(AT_FDCWD,tmp.c_str(),AT_FDCWD,dir.c_str(),RENAME_EXCHANGE))
+                throw std::runtime_error("无法安全替换模型，原文件已保留");
+        }
+    } catch(...) { tryDiscardStage(tmp,pack); throw; }
+    // Either the verified duplicate or the replaced tree; never undo a successful commit.
+    tryDiscardStage(tmp,pack);
     return pack.kind;
 }
 } // namespace scribe

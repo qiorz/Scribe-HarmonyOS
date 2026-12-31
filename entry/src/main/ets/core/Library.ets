@@ -59,6 +59,7 @@ export class Library {
   paused: boolean = false
   importing: boolean = false
   initialized: boolean = false
+  debug: boolean = false
   threads: number = 4
   // Opt in for this process only. A driver failure also disarms later queue entries.
   useX90: boolean = false
@@ -169,8 +170,24 @@ export class Library {
   private nextId: number = 0
   onChange: () => void = () => {}
 
+  private async ensureBuiltin(context: common.UIAbilityContext, kind: string): Promise<void> {
+    if (this.installed.includes(kind)) return
+    const name = kind + '.sjmodel'
+    const raw = await context.resourceManager.getRawFd(name)
+    try {
+      if (await statfs.getFreeSize(context.filesDir) < raw.length + 64 * 1024 * 1024) {
+        throw new Error('可用空间不足，请清理存储后重启应用')
+      }
+      const installed = await native.install(raw.fd, raw.offset, raw.length, this.root)
+      if (installed !== kind) throw new Error('内置模型与清单不符')
+    } finally { await context.resourceManager.closeRawFd(name) }
+    this.installed = native.models(this.root)
+    if (!this.installed.includes(kind)) throw new Error('内置模型未能通过校验')
+  }
+
   async init(context: common.UIAbilityContext): Promise<void> {
     this.ctx = context
+    this.debug = context.applicationInfo.debug
     this.root = context.filesDir + '/models'
     if (context.applicationInfo.debug) {
       this.validationDir = context.getApplicationContext().filesDir + '/validation'
@@ -229,11 +246,10 @@ export class Library {
     this.items = loaded
     this.onChange()
     this.installed = native.models(this.root)
-    if (!this.installed.includes('base')) {
-      const raw = await context.resourceManager.getRawFd('base.sjmodel')
-      try { await native.install(raw.fd, raw.offset, raw.length, this.root) }
-      finally { await context.resourceManager.closeRawFd('base.sjmodel') }
-      this.installed = native.models(this.root)
+    await this.ensureBuiltin(context, 'sensevoice')
+    try { await this.ensureBuiltin(context, 'parakeet-v2') } catch (err) {
+      // A failed upgrade must not prevent access to existing tasks or SenseVoice.
+      this.error = (this.error ? this.error + '\n' : '') + '内置 Parakeet V2 未就绪，英语识别可能不可用：' + explain(err)
     }
     this.initialized = true
     this.info = '本地处理 · 文件不上传'
@@ -349,12 +365,23 @@ export class Library {
       opt.maxSelectNumber = 8
       const list = await new picker.DocumentViewPicker(this.context).select(opt)
       if (!list.length) return
+      this.error = ''
+      const failures: string[] = []
+      let completed = 0
       for (const file of list) {
-        this.info = '校验并安装 ' + new fileUri.FileUri(file).name
-        this.onChange()
-        await this.loadPack(file)
+        let name = `第 ${completed + failures.length + 1} 个模型包`
+        try {
+          name = new fileUri.FileUri(file).name || name
+          this.info = '校验并安装 ' + name
+          this.onChange()
+          await this.loadPack(file)
+          completed++
+        } catch (e) {
+          failures.push(name + '：' + explain(e))
+        }
       }
-      this.info = '模型已更新 · 仅本机可用'
+      this.info = `本地模型包：${completed}/${list.length} 已通过校验`
+      this.error = failures.join('；')
     } finally { this.importing = false; this.onChange() }
   }
 
@@ -378,7 +405,16 @@ export class Library {
     if (!t.actual) {
       t.actual = t.model === 'auto' ? choose(t.language, this.installed) : t.model
     }
-    if (!kinds.includes(t.actual) || !this.installed.includes(t.actual)) throw new Error('请先在模型中心安装所选模型')
+    const bilingual = t.actual === 'bilingual-base' || t.actual === 'bilingual-v2'
+    if (bilingual) {
+      if (!this.installed.includes('sensevoice') ||
+        (t.actual === 'bilingual-base' && !this.installed.includes('base')) ||
+        (t.actual === 'bilingual-v2' && !this.installed.includes('parakeet-v2'))) {
+        throw new Error('请先恢复中英分段所需的模型，再继续转写')
+      }
+    } else if (!kinds.includes(t.actual) || !this.installed.includes(t.actual)) {
+      throw new Error('请先在模型中心安装所选模型')
+    }
     this.save(t)
     const input = await this.source(t, false)
     const file = input.file
@@ -412,14 +448,16 @@ export class Library {
             await native.release()
             continue
           }
-          if (experimental || retryV2 || t.x90Used || t.actual === 'base') throw e as Error
-          t.fallback = t.actual + ' 失败，当前片段重试 Base：' + explain(e)
-          t.actual = 'base'
+          const fallback = bilingual ? 'sensevoice' : (this.installed.includes('base') ? 'base' : '')
+          if (experimental || retryV2 || t.x90Used || t.actual === 'base' || t.actual === 'sensevoice' || !fallback) throw e as Error
+          t.fallback = (bilingual ? '中英分段' : t.actual) + ' 失败，当前片段改用 ' + (fallback === 'sensevoice' ? 'SenseVoice' : 'Whisper Base') + '：' + explain(e)
+          t.actual = fallback
           this.save(t)
           await native.release()
           continue
         }
         // Storage or layout errors must not trigger a second decode of the window.
+        if (block.englishFallback) t.fallback = '部分英文片段未能复识，已保留首遍结果，请回听核对。'
         commit(t, block, Date.now() - begin)
         if (accelerated) {
           t.x90Used = true
@@ -500,7 +538,20 @@ export class Library {
     await this.releasePlayer()
   }
 
+  // Check capabilities before opening the file; allocate the renderer only after decoding.
+  private rendererFactory(): () => Promise<audio.AudioRenderer> {
+    if (canIUse('SystemCapability.Multimedia.Audio.Core') && canIUse('SystemCapability.Multimedia.Audio.Renderer')) {
+      return () => audio.createAudioRenderer({
+        streamInfo: { samplingRate: audio.AudioSamplingRate.SAMPLE_RATE_16000, channels: audio.AudioChannel.CHANNEL_1,
+          sampleFormat: audio.AudioSampleFormat.SAMPLE_FORMAT_S16LE, encodingType: audio.AudioEncodingType.ENCODING_TYPE_RAW },
+        rendererInfo: { usage: audio.StreamUsage.STREAM_USAGE_AUDIOBOOK, rendererFlags: 0 }
+      })
+    }
+    throw new Error('当前设备不支持音频回听，仍可转写、校对和导出字幕')
+  }
+
   async listen(t: Task, index: number, from: number, to: number, cue: number = -1): Promise<void> {
+    const createRenderer = this.rendererFactory()
     // Claim the request before any await: rapid taps must not share a generation.
     const serial = ++this.playId
     this.onPlayback(new Playback(t.id, cue, index))
@@ -515,11 +566,7 @@ export class Library {
       } finally { fs.closeSync(source.file) }
       if (serial !== this.playId) return
       if (!data.byteLength) throw new Error('该区间没有可试听的音频')
-      const player = await audio.createAudioRenderer({
-        streamInfo: { samplingRate: audio.AudioSamplingRate.SAMPLE_RATE_16000, channels: audio.AudioChannel.CHANNEL_1,
-          sampleFormat: audio.AudioSampleFormat.SAMPLE_FORMAT_S16LE, encodingType: audio.AudioEncodingType.ENCODING_TYPE_RAW },
-        rendererInfo: { usage: audio.StreamUsage.STREAM_USAGE_AUDIOBOOK, rendererFlags: 0 }
-      })
+      const player = await createRenderer()
       if (serial !== this.playId) { await player.release(); return }
       this.player = player
       const bytes = new Uint8Array(data)

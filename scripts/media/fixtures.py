@@ -62,3 +62,41 @@ def container(web):
 with wave.open(str(root / "stereo.wav"), "wb") as out:
     out.setparams((2, 2, 44100, 0, "NONE", ""))
     out.writeframes(struct.pack("<hh", 4096, 12288) * (44100 * 4))
+
+
+def short_aac(rate, length, config):
+    # Full silent AAC-LC frames followed by a partial presentation interval.
+    # The decoder still returns 1024 samples for that last packet. No encoder needed.
+    def box(key, data):
+        return struct.pack(">I4s", len(data) + 8, key) + data
+
+    def u32(*values):
+        return struct.pack(">" + "I" * len(values), *values)
+
+    full, tail = divmod(length, 1024)
+    assert full and tail
+    count = full + 1
+    silence = bytes.fromhex("01182007")  # mono single-channel element, zero bands, END
+    ftyp = box(b"ftyp", b"isom" + u32(0) + b"isommp42")
+    mdat = box(b"mdat", silence * count)
+    # MPEG-4 Audio, AAC-LC mono. AudioSpecificConfig selects the sample rate.
+    esds = box(b"esds", u32(0) + bytes.fromhex(
+        f"0319000100 041140150000000000800000008000 0502{config} 060102"))
+    audio = box(b"mp4a", bytes(6) + struct.pack(">HIIHHII", 1, 0, 0, 1, 16, 0, rate << 16) + esds)
+    stbl = box(b"stbl", box(b"stsd", u32(0, 1) + audio)
+               + box(b"stts", u32(0, 2, full, 1024, 1, tail))
+               + box(b"stsc", u32(0, 1, 1, count, 1))
+               + box(b"stsz", u32(0, len(silence), count))
+               + box(b"stco", u32(0, 1, len(ftyp) + 8)))
+    dinf = box(b"dinf", box(b"dref", u32(0, 1) + box(b"url ", u32(1))))
+    minf = box(b"minf", box(b"smhd", u32(0, 0)) + dinf + stbl)
+    hdlr = box(b"hdlr", u32(0, 0) + b"soun" + bytes(13))
+    mdia = box(b"mdia", box(b"mdhd", u32(0, 0, 0, rate, length, 0x55C40000)) + hdlr + minf)
+    matrix = u32(65536, 0, 0, 0, 65536, 0, 0, 0, 1 << 30)
+    tkhd = box(b"tkhd", u32(3, 0, 0, 1, 0, length, 0, 0, 0, 1 << 24) + matrix + bytes(8))
+    mvhd = box(b"mvhd", u32(0, 0, 0, rate, length, 65536, 1 << 24, 0, 0) + matrix + bytes(24) + u32(2))
+    return ftyp + mdat + box(b"moov", mvhd + box(b"trak", tkhd + mdia))
+
+
+(root / "short-tail.m4a").write_bytes(short_aac(16000, 47 * 1024 + 16, "1408"))
+(root / "resample-tail.m4a").write_bytes(short_aac(44100, 132741, "1208"))

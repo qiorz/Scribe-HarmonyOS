@@ -1,6 +1,7 @@
 import { util } from '@kit.ArkTS'
-import { Market, MarketState } from '../core/Market'
-import { modelOrder, titleOf, sizeOf, modelHint, offered, checkSpace, installModule, deletionBlock, removeModel } from '../core/ModelCenter'
+import { privacyLabel, usageLabel, viewDocument } from '../core/Privacy'
+import { modelOrder, titleOf, modelHint, modelSourceHint, builtIn, deletionBlock, removeModel } from '../core/ModelCenter'
+import { githubModelsUrl } from '../core/Links'
 import { common } from '@kit.AbilityKit'
 import { hilog } from '@kit.PerformanceAnalysisKit'
 import { AudioTrack } from 'libscribe.so'
@@ -17,6 +18,7 @@ const pale: string = '#E3F4EF'
 const canvas: string = '#F2F6F6'
 const white: string = '#FFFFFF'
 const warning: string = '#A94A14'
+const splitWidth: number = 860
 
 class View {
   audioMode: string = 'keep'
@@ -31,6 +33,7 @@ class View {
   working: boolean = false
   importing: boolean = false
   paused: boolean = false
+  debug: boolean = false
   info: string = ''
   error: string = ''
   device: string = ''
@@ -47,6 +50,7 @@ class View {
     this.working = store.working
     this.paused = store.paused
     this.importing = store.importing
+    this.debug = store.debug
     this.info = store.info
     this.error = store.error
     this.device = store.device
@@ -90,7 +94,9 @@ struct Index {
   @State private draft: string = ''
   @State private result: string = ''
   @State private testing: boolean = false
-  @State private viewport: number = 1100
+  @State private viewport: number = 1200
+  @State private windowHeight: number = 800
+  @State private exporting: boolean = false
   @State private detail: boolean = false
   @State private storageSummary: string = '正在统计…'
   @State private storageBusy: boolean = false
@@ -98,25 +104,28 @@ struct Index {
   @State private cacheCount: number = 0
   private usage?: DiskUsage
   private selectedId: string = ''
-
-  @State private speed: number = 0
-  private lastBytes: number = 0
-  private lastTime: number = 0
-  private progress(s: MarketState): void {
-    const now = Date.now()
-    if (s.phase !== 'downloading' || s.received < this.lastBytes) {
-      this.speed = 0; this.lastTime = now; this.lastBytes = s.received
-    } else if (now - this.lastTime >= 700) {
-      this.speed = (s.received - this.lastBytes) * 1000 / (now - this.lastTime)
-      this.lastTime = now; this.lastBytes = s.received
-    }
-    this.marketState = s
-  }
-  @State private marketState: MarketState = new MarketState()
-  @State private getting: string = ''
   @State private licenseOpen: boolean = false
   @State private licenses: string[] = []
-  private market: Market = new Market()
+  @State private documentBusy: boolean = false
+  @State private showingPolicy: boolean = true
+  @State private documentText: string = ''
+  @State private documentFailed: boolean = false
+  private async toggleDocument(policy: boolean): Promise<void> {
+    if (this.documentBusy) return
+    const collapse = this.showingPolicy === policy && !!this.documentText
+    this.documentText = ''
+    this.documentFailed = false
+    if (collapse) return
+    this.showingPolicy = policy
+    this.documentBusy = true
+    try {
+      this.documentText = await viewDocument(this.getUIContext().getHostContext() as common.UIAbilityContext, policy)
+    } catch {
+      this.documentFailed = true
+    } finally {
+      this.documentBusy = false
+    }
+  }
   private loadNotices(): void {
     this.licenseOpen = !this.licenseOpen
     if (!this.licenseOpen || this.licenses.length) return
@@ -133,45 +142,24 @@ struct Index {
       this.licenses = pages
     }).catch(() => { this.licenses = ['暂时无法读取许可文本'] })
   }
-  private requestModel(kind: string): void {
-    if (this.getting || this.testing || library.working || library.importing || !offered(kind)) return
-    if (kind === 'x90-v2' && (!library.x90Device || !library.installed.includes('parakeet-v2'))) return
-    this.getUIContext().showAlertDialog({
-      title: '通过应用市场获取 ' + titleOf(kind) + '？',
-      message: '模型数据约 ' + formatBytes(sizeOf(kind)) + '。下载模块和解包各需一份空间，建议使用 WLAN。转写文件不会上传。',
-      primaryButton: { value: '取消', action: () => {} },
-      secondaryButton: { value: '获取', action: () => { this.beginModel(kind).catch((e: Error) => this.fail(e)) } }
-    })
+  private async importLocalModels(): Promise<void> {
+    if (!this.view.ready || this.testing || library.working || library.importing) return
+    await library.importPacks()
   }
-  private async beginModel(kind: string): Promise<void> {
-    if (this.getting || this.testing || library.working || library.importing || !offered(kind)) return
-    this.getting = kind
-    library.error = ''
-    this.marketState = new MarketState()
-    try {
-      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext
-      await checkSpace(library.root, sizeOf(kind), this.market.installed(kind) ? 1 : 2)
-      if (this.getting !== kind) return
-      await this.market.prepare(ctx, kind, (s: MarketState) => {
-        this.progress(s)
-        if (['done', 'error', 'cancelled'].includes(s.phase)) {
-          this.getting = ''
-          this.refresh()
-          this.updateStorage()
-        }
-      }, (fd: number, offset: number, length: number) => installModule(library, kind, fd, offset, length))
-    } catch (err) { this.getting = ''; throw err as Error }
+  private openModels(): void {
+    if (this.testing || library.working || library.importing) return
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext
+    ctx.openLink(githubModelsUrl).catch((e: Error) => this.fail(e))
   }
   private confirmRemove(kind: string): void {
     const reason = deletionBlock(library, kind)
     if (reason) { this.fail(new Error(reason)); return }
     this.getUIContext().showAlertDialog({
       title: '移除 ' + titleOf(kind) + '？',
-      message: '仅删除解包后的模型副本，保留字幕、回听和原件。应用市场安装的模块仍可能占用空间。',
+      message: '仅删除本地模型副本，保留字幕、回听和原件。需要时可从 GitHub 重新下载并导入。',
       primaryButton: { value: '取消', action: () => {} },
       secondaryButton: { value: '移除', fontColor: warning, action: () => {
-        if (this.marketState.kind === kind) this.marketState = new MarketState()
-        if (!this.getting && !this.testing) removeModel(library, kind).catch((e: Error) => this.fail(e))
+        if (!this.testing) removeModel(library, kind).catch((e: Error) => this.fail(e))
       } }
     })
   }
@@ -235,9 +223,6 @@ struct Index {
       .catch((e: Error) => { this.result = explain(e) }).finally(() => { this.testing = false })
   }
   aboutToDisappear(): void {
-    this.market.dispose()
-    this.getting = ''
-    this.marketState = new MarketState()
     library.onChange = () => {}
     library.stop().catch(() => {})
     library.onPlayback = () => {}
@@ -376,19 +361,32 @@ struct Index {
       hilog.info(0x1717, 'Scribe', 'Accelerator: %{public}s', value)
     }).catch((err: Error) => { this.result = explain(err) }).finally(() => { this.testing = false })
   }
-  private export(): void {
-    if (this.editing >= 0) { this.fail(new Error('请先保存或取消当前编辑')); return }
-    const tasks = this.marked.length ? this.view.jobs.filter((t: Task) => this.marked.includes(t.id)) : [this.view.current]
-    library.exportBatch(tasks).catch((err: Error) => this.fail(err))
+  private canUseFiles(): boolean {
+    return this.view.ready && !this.view.importing && !this.view.working && !this.testing &&
+      !this.exporting && this.editing < 0
+  }
+  private export(currentOnly: boolean = false): void {
+    if (this.editing >= 0 || this.exporting) return
+    const tasks = !currentOnly && this.marked.length ?
+      this.view.jobs.filter((t: Task) => this.marked.includes(t.id)) : [this.view.current]
+    this.exporting = true
+    library.exportBatch(tasks).catch((err: Error) => this.fail(err)).finally(() => { this.exporting = false })
+  }
+  private fileShortcut(open: boolean): void {
+    if (this.tab !== '工作台' || !this.canUseFiles() || this.storageBusy || library.importing || library.working) return
+    if (open) this.pick()
+    else if (this.marked.length || ((this.viewport >= splitWidth || this.detail) && this.subtitles.length)) this.export()
   }
 
   @Builder
   header() {
-    Row({ space: 14 }) {
-      Image($r('app.media.icon')).width(38).height(38)
-      Text('声笺').fontSize(23).fontWeight(FontWeight.Bold).fontColor(ink).margin({ right: 12 })
+    Row({ space: this.viewport < 540 ? 8 : 14 }) {
+      if (this.viewport >= 440) {
+        Image($r('app.media.icon')).width(38).height(38)
+        Text($r('app.string.app_name')).fontSize(this.viewport < 540 ? 16 : 21).maxLines(1).fontWeight(FontWeight.Bold).fontColor(ink).margin({ right: 12 })
+      }
       ForEach(['工作台', '模型与设备'], (title: string) => {
-        Text(title).fontSize(15).fontColor(this.tab === title ? green : muted)
+        Text(title).focusable(true).fontSize(15).fontColor(this.tab === title ? green : muted)
           .fontWeight(this.tab === title ? FontWeight.Bold : FontWeight.Regular)
           .padding({ top: 12, bottom: 12 }).onClick(() => {
             if (this.tab !== title) this.stopAudio()
@@ -399,9 +397,11 @@ struct Index {
       if (this.viewport > 950) {
         Text(this.view.info).fontSize(12).fontColor(muted).maxLines(1).constraintSize({ maxWidth: 260 })
       }
-      Button('＋ 导入', { type: ButtonType.Normal }).actionStyle(true, this.view.ready && !this.view.importing && !this.view.working && !this.testing && !this.getting)
+      Button('＋ 导入', { type: ButtonType.Normal }).actionStyle(true, this.canUseFiles())
         .onClick(() => this.pick())
-    }.width('100%').padding({ left: 24, right: 24 }).height(74).backgroundColor(white)
+        .keyboardShortcut('o', [ModifierKey.CTRL], () => this.fileShortcut(true))
+    }.width('100%').padding({ left: this.viewport < 540 ? 12 : 24, right: this.viewport < 540 ? 12 : 24 }).height(this.windowHeight < 650 ? 54 : 74).backgroundColor(white)
+      .keyboardShortcut('e', [ModifierKey.CTRL], () => this.fileShortcut(false))
   }
   @Builder
   tile(t: Task) {
@@ -431,7 +431,7 @@ struct Index {
         Text(`任务  ${this.view.jobs.length}`).fontSize(18).fontWeight(FontWeight.Bold).fontColor(ink)
         Blank()
         Button(this.view.working ? (this.view.paused ? '暂停中' : '暂停') : '开始队列', { type: ButtonType.Normal })
-          .actionStyle(true, this.view.working ? !this.view.paused : this.view.ready && !this.view.importing && !this.testing && !this.getting && this.view.jobs.some((t: Task) => t.state === 'ready'))
+          .actionStyle(true, this.view.working ? !this.view.paused : this.view.ready && !this.view.importing && !this.testing && this.view.jobs.some((t: Task) => t.state === 'ready'))
           .onClick(() => this.startQueue())
       }.width('100%')
       List({space: 8}) {
@@ -446,18 +446,18 @@ struct Index {
               this.marked = this.marked.length ? [] : this.view.jobs.filter((t: Task) => t.cues.length > 0).map((t: Task) => t.id)
             })
           Blank()
-          Button(`导出所选 (${this.marked.length})`, { type: ButtonType.Normal }).actionStyle(false, this.marked.length > 0)
+          Button(`导出所选 (${this.marked.length})`, { type: ButtonType.Normal }).actionStyle(false, this.marked.length > 0 && this.editing < 0 && !this.exporting)
             .onClick(() => this.export())
         }.width('100%')
       }
-    }.width(this.viewport < 790 ? '100%' : 312).height('100%').padding({ left: 18, right: 12, top: 12, bottom: 12 })
+    }.width(this.viewport < splitWidth ? '100%' : Math.min(380, Math.max(312, this.viewport * 0.28))).height('100%').padding({ left: 18, right: 12, top: 12, bottom: 12 })
   }
   @Builder
   choices() {
     Row({ space: 9 }) {
       Text('识别').fontSize(13).fontColor(muted)
       Select((['auto'].concat(this.view.available)).map((k: string): SelectOption => { const o: SelectOption = { value: modelName(k) }; return o }))
-        .value(modelName(this.view.current.model)).font({ size: 14 }).onSelect((i: number) => {
+        .value(modelName(this.view.current.model)).font({ size: 14 }).layoutWeight(1).onSelect((i: number) => {
           this.view.current.model = ['auto'].concat(this.view.available)[i]; this.view.current.actual = ''; this.persist(this.view.current)
         })
       if (this.view.current.model === 'auto' || this.view.current.model === 'base' || this.view.current.model === 'small' || this.view.current.model === 'qwen3-06' || this.view.current.model === 'sensevoice') {
@@ -475,27 +475,31 @@ struct Index {
   }
   @Builder
   config() {
-    Column({ space: 12 }) {
+    Column({ space: this.windowHeight < 560 ? 6 : 12 }) {
       Row({space: 10}) {
-        if (this.viewport < 790) {
+        if (this.viewport < splitWidth) {
           Button('返回', { type: ButtonType.Normal }).actionStyle(false, true)
             .onClick(() => { this.leaveDetail() })
         }
         Text(this.view.current.name).fontSize(18).fontColor(ink).fontWeight(FontWeight.Bold).maxLines(1).layoutWeight(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
         if (this.subtitles.length) {
-          Button('导出本项', { type: ButtonType.Normal }).actionStyle(false, this.editing < 0)
-            .onClick(() => { library.exportBatch([this.view.current]).catch((e: Error) => this.fail(e)) })
+          Button('导出本项', { type: ButtonType.Normal }).actionStyle(false, this.editing < 0 && !this.exporting)
+            .onClick(() => this.export(true))
         }
       }
       if (this.view.current.state !== 'running' && this.view.current.state !== 'done' && !this.view.current.cursor) {
         this.choices()
+        if (this.view.current.model === 'auto') {
+          Text('如果确定整段录音都是中文或英文，可以直接指定对应语言，减少额外识别耗时并提高精度。')
+            .fontSize(13).fontColor(muted).width('100%')
+        }
         if (this.view.current.tracks.length > 1) {
           Row({ space: 8 }) {
             Text('音轨').fontColor(muted).fontSize(13)
             Select(this.view.current.tracks.map((a: AudioTrack): SelectOption => { const o: SelectOption = {value: trackName(a)}; return o }))
               .value(this.view.current.track < 0 ? '请选择音轨' : trackName(this.view.current.tracks.find((a: AudioTrack) => a.index === this.view.current.track) as AudioTrack))
-              .font({ size: 14 }).layoutWeight(1).enabled(!this.view.working && !this.view.importing && !this.getting).onSelect((i: number) => {
+              .font({ size: 14 }).layoutWeight(1).enabled(!this.view.working && !this.view.importing).onSelect((i: number) => {
                 this.stopAudio()
                 library.switchTrack(this.view.current, this.view.current.tracks[i].index).catch((e: Error) => this.fail(e))
               })
@@ -529,7 +533,7 @@ struct Index {
       if (this.view.current.error || this.view.current.fallback) {
         Text([this.view.current.error, this.view.current.fallback].filter((s: string) => !!s).join('\n')).fontColor(warning).fontSize(13).width('100%')
       }
-    }.padding(18).width('100%').borderRadius(16).backgroundColor(white)
+    }.padding(this.viewport < 540 || this.windowHeight < 560 ? 10 : 18).width('100%').borderRadius(16).backgroundColor(white)
   }
   @Builder
   cueRow(t: Task, c: Subtitle, i: number) {
@@ -541,20 +545,39 @@ struct Index {
       }.width(90).padding({ top: 8, bottom: 8 }).onClick(() => {
         this.listen(t, i, c.startMs, c.endMs)
       })
-      if (this.editing === i) {
-        TextArea({ text: this.draft }).fontSize(16).layoutWeight(1).onChange((value: string) => {this.draft = value})
-        Button('保存', { type: ButtonType.Normal }).actionStyle(true, this.draft.trim().length > 0)
-          .onClick(() => this.saveRow(t, c))
-        Text('取消').fontColor(muted).onClick(() => {this.editing = -1})
-      } else {
-        Text(t.wordTarget ? c.text : wrap(c.text)).id(`cue-text-${i}`).fontSize(16).lineHeight(25).fontColor(ink).layoutWeight(1).onClick(() => {
-          this.listen(t, i, c.startMs, c.endMs)
-        })
-        Text('编辑').padding(8).fontSize(13).fontColor(green).enabled(this.editing < 0 && (t.state === 'done' || !this.view.working))
-          .onClick(() => { this.editing = i; this.draft = c.text })
-      }
+      Text(t.wordTarget ? c.text : wrap(c.text)).id(`cue-text-${i}`).fontSize(16).lineHeight(25).fontColor(ink).layoutWeight(1).onClick(() => {
+        this.listen(t, i, c.startMs, c.endMs)
+      })
+      Text('编辑').focusable(true).padding(8).fontSize(13).fontColor(green).enabled(this.editing < 0 && (t.state === 'done' || !this.view.working))
+        .onClick(() => { this.detail = true; this.draft = c.text; this.editing = i })
     }.padding({ left: 12, right: 12, top: 10, bottom: 10 }).width('100%')
-      .backgroundColor(this.activeCue === i ? pale : white)
+      .alignItems(VerticalAlign.Top).backgroundColor(this.activeCue === i || this.editing === i ? pale : white)
+  }
+  private saveDraft(): void {
+    const cue = this.subtitles[this.editing]
+    if (cue && this.draft.trim().length) this.saveRow(this.view.current, cue)
+  }
+  private editShortcut(save: boolean): void {
+    if (this.tab !== '工作台' || this.editing < 0 || library.importing || library.working ||
+      this.testing || this.storageBusy || this.exporting) return
+    if (save) this.saveDraft()
+    else this.editing = -1
+  }
+  @Builder
+  draftPanel() {
+    Column({ space: 8 }) {
+      Row({ space: 10 }) {
+        Text(`编辑第 ${this.editing + 1} 条`).fontSize(15).fontColor(ink).layoutWeight(1)
+        Button('取消', { type: ButtonType.Normal }).actionStyle(false, true)
+          .onClick(() => { this.editing = -1 })
+          .keyboardShortcut(FunctionKey.ESC, [], () => this.editShortcut(false))
+        Button('保存', { type: ButtonType.Normal }).actionStyle(true, this.draft.trim().length > 0)
+          .onClick(() => this.saveDraft())
+          .keyboardShortcut('s', [ModifierKey.CTRL], () => this.editShortcut(true))
+      }.width('100%')
+      TextArea({ text: this.draft }).fontSize(16).width('100%').height(Math.max(64, Math.min(180, this.windowHeight * 0.20)))
+        .onChange((value: string) => { this.draft = value })
+    }.padding(10).width('100%').borderRadius(16).backgroundColor(white)
   }
   @Builder
   playbackPanel() {
@@ -562,8 +585,7 @@ struct Index {
       Column({ space: 7 }) {
         Row({ space: 6 }) {
           Text(!this.playback.duration ? '正在准备试听…' : this.playback.cue < 0 ? `试听音轨 ${this.playback.track}` : `正在回听第 ${this.playback.cue + 1} 条`)
-            .fontSize(13).fontWeight(FontWeight.Medium).fontColor(green)
-          Blank()
+            .fontSize(13).fontWeight(FontWeight.Medium).fontColor(green).layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
           if (this.playback.duration > 0) {
             Text(`${previewTime(this.playback.elapsed)} / ${previewTime(this.playback.duration)}`).fontSize(12).fontColor(muted)
           }
@@ -577,8 +599,14 @@ struct Index {
   }
   @Builder
   editor() {
-    Column({space: 12}) {
-      this.config()
+    Column({ space: this.windowHeight < 650 ? 6 : 12 }) {
+      if (this.editing >= 0) {
+        this.draftPanel()
+      } else {
+        Scroll() { this.config() }
+          .width('100%').constraintSize({ maxHeight: Math.max(76, this.windowHeight * (this.subtitles.length || this.windowHeight < 420 || this.view.error ? 0.30 : 0.40)) })
+          .borderRadius(16)
+      }
       if (this.subtitles.length) {
         List() {
           ForEach(this.subtitles, (c: Subtitle, i: number) => {
@@ -587,39 +615,42 @@ struct Index {
         }.id('subtitle-list').divider({ strokeWidth: 1, color: '#E6EEEE', startMargin: 14, endMargin: 14 }).borderRadius(16)
           .backgroundColor(white).layoutWeight(1).width('100%')
       } else {
-        Column({space: 16}) {
-          Text(this.view.current.state === 'running' ? '正在识别人声…' : this.view.current.track === -1 ? '请先选择需要转写的音轨' : '字幕会显示在这里')
-            .fontSize(18).fontColor(ink)
-          if (this.view.current.state === 'ready') {
-            Button(this.view.current.cursor ? '继续转写' : '开始队列', { type: ButtonType.Normal }).actionStyle(true, !this.view.working && !this.view.importing && !this.testing)
-              .onClick(() => this.startQueue())
-          }
-        }.layoutWeight(1).justifyContent(FlexAlign.Center).width('100%')
+        Scroll() {
+          Column({space: 16}) {
+            Text(this.view.current.state === 'running' ? '正在识别人声…' : this.view.current.track === -1 ? '请先选择需要转写的音轨' : '字幕会显示在这里')
+              .fontSize(18).fontColor(ink)
+            if (this.view.current.state === 'ready') {
+              Button(this.view.current.cursor ? '继续转写' : '开始队列', { type: ButtonType.Normal }).actionStyle(true, !this.view.working && !this.view.importing && !this.testing)
+                .onClick(() => this.startQueue())
+            }
+          }.width('100%')
+        }.layoutWeight(1).width('100%')
       }
       if (this.playback.taskId === this.view.current.id && this.playback.taskId.length > 0) { this.playbackPanel() }
-      Row({space: 10}) {
-        if (this.view.current.state === 'error') {
-          Button('重试', { type: ButtonType.Normal }).actionStyle(true, !this.getting && !this.view.importing && !this.view.working)
-            .onClick(() => { this.view.current.state = 'ready'; this.persist(this.view.current); if (!this.view.working) this.startQueue() })
-        }
-        if (this.view.current.state === 'done' && !this.view.current.wordTarget && !this.view.current.balanced && this.subtitles.length) {
-          Button(this.view.current.originalCues ? '还原断句' : '均衡断句', { type: ButtonType.Normal })
-            .actionStyle(false, this.editing < 0).onClick(() => this.reflow(this.view.current))
-        }
-        Blank()
-        if (this.view.current.state !== 'running' && !this.view.importing && !this.getting) {
-          if (!this.view.working && library.hasReplay(this.view.current)) {
-            Text('移除回听 ' + formatBytes(this.view.current.replayBytes ?? 0)).fontSize(13).padding(6).fontColor(muted)
-              .onClick(() => this.confirmReplay(this.view.current))
+      if (this.editing < 0) {
+        Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.End, alignItems: ItemAlign.Center }) {
+          if (this.view.current.state === 'error') {
+            Button('重试', { type: ButtonType.Normal }).actionStyle(true, !this.view.importing && !this.view.working)
+              .onClick(() => { this.view.current.state = 'ready'; this.persist(this.view.current); if (!this.view.working) this.startQueue() })
           }
-          Text('重新关联').enabled(!this.view.working).padding(8).fontSize(14).fontColor(muted).onClick(() => this.pick(this.view.current))
-          Text('删除').padding(8).fontSize(14).fontColor(warning).onClick(() => this.remove(this.view.current))
-        } else if (this.viewport < 790 && this.view.working) {
-          Button('暂停', { type: ButtonType.Normal }).actionStyle(false, !this.view.paused)
-            .onClick(() => this.startQueue())
-        }
-      }.width('100%')
-    }.height('100%').layoutWeight(1).padding({ left: 6, top: 12, bottom: 12, right: 18 })
+          if (this.view.current.state === 'done' && !this.view.current.wordTarget && !this.view.current.balanced && this.subtitles.length) {
+            Button(this.view.current.originalCues ? '还原断句' : '均衡断句', { type: ButtonType.Normal })
+              .actionStyle(false, this.editing < 0).onClick(() => this.reflow(this.view.current))
+          }
+          if (this.view.current.state !== 'running' && !this.view.importing) {
+            if (!this.view.working && library.hasReplay(this.view.current)) {
+              Text(this.viewport < 480 ? '移除回听' : '移除回听 ' + formatBytes(this.view.current.replayBytes ?? 0)).fontSize(13).padding(6).fontColor(muted)
+                .onClick(() => this.confirmReplay(this.view.current))
+            }
+            Text('重新关联').enabled(!this.view.working).padding(8).fontSize(14).fontColor(muted).onClick(() => this.pick(this.view.current))
+            Text('删除').padding(8).fontSize(14).fontColor(warning).onClick(() => this.remove(this.view.current))
+          } else if (this.viewport < splitWidth && this.view.working) {
+            Button('暂停', { type: ButtonType.Normal }).actionStyle(false, !this.view.paused)
+              .onClick(() => this.startQueue())
+          }
+        }.width('100%')
+      }
+    }.height('100%').layoutWeight(1).padding({ left: this.viewport < 540 ? 8 : this.viewport < splitWidth ? 18 : 6, top: 8, bottom: 8, right: this.viewport < 540 ? 8 : 18 })
   }
   @Builder
   storagePanel() {
@@ -630,7 +661,7 @@ struct Index {
           .enabled(!this.storageBusy && this.view.ready && !this.view.working && !this.view.importing && !this.testing)
           .onClick(() => this.updateStorage())
         Button('清理缓存', { type: ButtonType.Normal }).id('clear-cache')
-          .actionStyle(false, !this.getting && this.cacheCount > 0 && !this.storageBusy && this.view.ready &&
+          .actionStyle(false, this.cacheCount > 0 && !this.storageBusy && this.view.ready &&
             !this.view.working && !this.view.importing && !this.testing)
           .onClick(() => this.confirmCleanup())
       }.width('100%')
@@ -662,54 +693,23 @@ struct Index {
     }.width('100%').padding(16).backgroundColor(white).borderRadius(14).alignItems(HorizontalAlign.Start)
   }
   @Builder
-  transferPanel() {
-    Column({ space: 8 }) {
-      Text(titleOf(this.marketState.kind) + ' · ' + this.marketState.message).fontSize(15)
-        .fontColor(this.marketState.phase === 'error' ? warning : green)
-      if (this.marketState.phase === 'downloading' || this.marketState.canResume || this.marketState.canConfirm) {
-        if (this.marketState.total > 0) {
-          Progress({value: this.marketState.received, total: this.marketState.total, type: ProgressType.Linear}).color(green).width('100%')
-        }
-        Text(formatBytes(this.marketState.received) + (this.marketState.total ? ' / ' + formatBytes(this.marketState.total) : '') +
-          (this.speed > 0 ? '  ·  ' + formatBytes(this.speed) + '/s' : '')).fontSize(13).fontColor(muted)
-      }
-      Row({ space: 12 }) {
-        if (this.marketState.canPause) {
-          Button('暂停').actionStyle(false, true).onClick(() => this.market.pause())
-        }
-        if (this.marketState.canResume) {
-          Button('继续').actionStyle(true, true).onClick(() => { this.market.resume().catch((e: Error) => this.fail(e)) })
-        }
-        if (this.marketState.canConfirm) {
-          Button('使用移动数据').actionStyle(false, true).onClick(() => this.market.confirmCellular())
-        }
-        if (this.marketState.canCancel) {
-          Button('取消').actionStyle(false, true).onClick(() => this.market.cancel())
-        }
-      }
-    }.width('100%').padding(16).borderRadius(14).backgroundColor(white).alignItems(HorizontalAlign.Start)
-  }
-  @Builder
   modelRow(kind: string) {
     Row({ space: 12 }) {
       Column({ space: 6 }) {
         Text(titleOf(kind)).fontSize(16).fontWeight(FontWeight.Medium).fontColor(ink)
         Text(modelHint(kind)).fontSize(13).fontColor(muted)
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-      if (kind === 'base') {
-        Text('已内置').fontSize(14).fontColor(green)
+      if (builtIn(kind)) {
+        Text(this.view.installed.includes(kind) ? '已内置' : '未就绪').fontSize(14)
+          .fontColor(this.view.installed.includes(kind) ? green : muted)
       } else if (this.view.installed.includes(kind)) {
         Text('已安装').fontSize(14).fontColor(green)
-        Text('移除').fontSize(14).fontColor(warning).padding(8).enabled(!this.getting && !this.view.working && !this.view.importing && !this.testing)
+        Text('移除').fontSize(14).fontColor(warning).padding(8).enabled(!this.view.working && !this.view.importing && !this.testing)
           .onClick(() => this.confirmRemove(kind))
       } else if (kind === 'x90-v2' && !this.view.installed.includes('parakeet-v2')) {
         Text('需安装 V2').fontSize(14).fontColor(muted)
-      } else if (offered(kind)) {
-        Button(this.getting === kind ? '获取中' : '获取', { type: ButtonType.Normal })
-          .actionStyle(false, !this.getting && this.view.ready && !this.view.working && !this.view.importing && !this.testing)
-          .onClick(() => this.requestModel(kind))
       } else {
-        Text('仅本地导入').fontSize(14).fontColor(muted)
+        Text(kind === 'x90-v2' ? '仅本地导入' : '未安装').fontSize(14).fontColor(muted)
       }
     }.width('100%').padding(16).borderRadius(14).backgroundColor(white)
   }
@@ -717,19 +717,43 @@ struct Index {
   setup() {
     Scroll() {
       Column({space: 14}) {
+        Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceEvenly }) {
+          Button(this.showingPolicy && this.documentBusy ? '正在打开…' :
+            (this.showingPolicy && this.documentText ? '收起隐私政策' : privacyLabel), { type: ButtonType.Normal })
+            .id('view-policy').actionStyle(false, !this.documentBusy).margin(4)
+            .onClick(() => { this.toggleDocument(true) })
+          Button(!this.showingPolicy && this.documentBusy ? '正在打开…' :
+            (!this.showingPolicy && this.documentText ? '收起' + usageLabel : usageLabel), { type: ButtonType.Normal })
+            .id('view-agreement').actionStyle(false, !this.documentBusy).margin(4)
+            .onClick(() => { this.toggleDocument(false) })
+        }.width('100%')
+        if (this.documentFailed) {
+          Text('暂时无法打开' + (this.showingPolicy ? privacyLabel : usageLabel) + '。请重试，或通过下方邮箱联系开发者。')
+            .fontSize(14).fontColor(warning).width('100%')
+        } else if (this.documentText) {
+          Text(this.documentText).fontSize(15).lineHeight(24).fontColor(ink).width('100%')
+            .padding(16).borderRadius(14).backgroundColor(white).copyOption(CopyOptions.LocalDevice)
+        }
+        Text('客服与隐私联系：2038148424@qq.com\n公开问题反馈：https://github.com/qiorz/Scribe-HarmonyOS/issues\n请勿在公开工单中提交录音、字幕或个人信息。')
+          .fontSize(14).fontColor(muted).lineHeight(21).width('100%').copyOption(CopyOptions.LocalDevice)
+        Text('工作台快捷键：Ctrl+O 导入，Ctrl+E 导出（优先勾选项）。编辑时 Ctrl+S 保存，Esc 取消。')
+          .fontSize(14).fontColor(muted).lineHeight(21).width('100%')
         this.storagePanel()
         this.audioPanel()
-        Row() {
-          Text('模型中心').fontColor(ink).fontSize(22).fontWeight(FontWeight.Bold).layoutWeight(1)
-          Button('导入离线包', { type: ButtonType.Normal }).actionStyle(true, this.view.ready && !this.getting && !this.testing && !this.view.importing && !this.view.working)
-            .onClick(() => { library.importPacks().catch((e: Error) => this.fail(e)) })
-        }.width('100%')
-        Text('内置 Whisper Base，可直接离线使用。可从本地导入 .sjmodel。获取和导入时都会校验完整性。')
+        Text('模型中心').fontColor(ink).fontSize(22).fontWeight(FontWeight.Bold).width('100%')
+        Button('从本地导入离线模型包', { type: ButtonType.Normal })
+          .id('import-local-models').actionStyle(true, this.view.ready && !this.testing && !this.view.importing && !this.view.working)
+          .onClick(() => { this.importLocalModels().catch((e: Error) => this.fail(e)) })
+        Button('打开 GitHub 下载更多模型', { type: ButtonType.Normal })
+          .id('open-github-releases').actionStyle(false, this.view.ready && !this.testing && !this.view.importing && !this.view.working)
+          .onClick(() => this.openModels())
+        Text(modelSourceHint()).fontColor(muted).fontSize(14).lineHeight(21).width('100%')
+        Text('模型页：' + githubModelsUrl).fontColor(muted).fontSize(13).lineHeight(20).width('100%').copyOption(CopyOptions.LocalDevice)
+        Text('内置 SenseVoiceSmall 和 Parakeet V2。其他模型（Whisper Base / Small、Parakeet Ultra、FireRedASR2 CTC、Qwen3-ASR）请从 GitHub Releases 下载，解压后导入。')
           .fontColor(muted).fontSize(14).width('100%')
-        Text(this.view.x90Device ? '此设备支持 X90A 实验加速，长英文录音推荐 Parakeet V2。' :
-          '节省空间可用内置 Base；中文推荐 SenseVoice，纯英文推荐 Parakeet V2。')
+        Text(this.view.x90Device ? '纯英文长录音建议选“英语”，可直接用 Parakeet V2 和 X90A 实验加速。' :
+          '已知语种可直接选中文或英语，减少重复计算。纯英文推荐 Parakeet V2。')
           .fontColor(green).fontSize(14).width('100%')
-        if (this.marketState.kind) { this.transferPanel() }
         ForEach(modelOrder.filter((k: string) => k !== 'x90-v2' || this.view.x90Device), (kind: string) => {
           this.modelRow(kind)
         }, (kind: string) => kind + this.view.installed.includes(kind))
@@ -739,7 +763,7 @@ struct Index {
               Text('Parakeet V2 · X90A NPU 实验').fontSize(16).fontWeight(FontWeight.Medium).fontColor(ink).layoutWeight(1)
               Toggle({ type: ToggleType.Switch, isOn: this.view.x90 })
                 .id('x90-v2-switch').selectedColor(green).accessibilityText('Parakeet V2 X90A NPU 实验')
-                .enabled(this.view.x90Ready && !this.getting && !this.view.working && !this.view.importing && !this.testing)
+                .enabled(this.view.x90Ready && !this.view.working && !this.view.importing && !this.testing)
                 .onChange((on: boolean) => library.selectX90(on))
             }.width('100%')
             Text(!this.view.x90Ready ?
@@ -759,42 +783,47 @@ struct Index {
             }, (_text: string, i: number) => i.toString())
           }.height(320).width('100%').padding(12).backgroundColor(white).borderRadius(14)
         }
-        Row() {
+        Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween, alignItems: ItemAlign.Center }) {
           Text('推理设备').fontSize(19).fontWeight(FontWeight.Bold).fontColor(ink)
-          Blank()
-          if (this.view.ready && library.validationDir) {
-            Button('运行公开样本验收', { type: ButtonType.Normal }).actionStyle(false, !this.getting && !this.testing && !this.view.working && !this.view.importing)
+          if (this.view.ready && this.view.debug && library.validationDir) {
+            Button('运行公开样本验收', { type: ButtonType.Normal }).actionStyle(false, !this.testing && !this.view.working && !this.view.importing)
               .onClick(() => this.runSuite())
           }
-          Button('测试 NNRt 算子', { type: ButtonType.Normal }).actionStyle(false, !this.getting && !this.testing && !this.view.working)
-            .onClick(() => this.test())
+          if (this.view.debug) {
+            Button('测试 NNRt 算子', { type: ButtonType.Normal }).actionStyle(false, !this.testing && !this.view.working)
+              .onClick(() => this.test())
+          }
         }.width('100%')
         Text(this.view.device + '\n' + (this.result || '未运行算子测试') +
           (this.view.x90 ? '\n仅 Parakeet V2 使用 X90A 实验模式，其余模型走 CPU。' : '\n当前识别使用 CPU。算子通过不代表语音模型已用上 NPU。'))
           .fontSize(14).lineHeight(23).fontColor(muted).width('100%').copyOption(CopyOptions.LocalDevice)
-      }.padding(24).constraintSize({maxWidth: 880}).width('100%')
+      }.padding(this.viewport < 540 ? 12 : 24).constraintSize({maxWidth: 880}).width('100%')
     }.layoutWeight(1).width('100%')
   }
   @Builder
   empty() {
-    Column({space: 18}) {
-      Image($r('app.media.icon')).width(86).height(86)
-      Text('把录音变成可校对的字幕').fontSize(27).fontColor(ink).fontWeight(FontWeight.Bold)
-      Text('支持 MP3、WAV、M4A、MP4、MKV、WebM 和 Opus 等格式').fontSize(15).fontColor(muted)
-      Button('选择音频或视频', { type: ButtonType.Normal }).actionStyle(true, this.view.ready && !this.view.importing && !this.view.working && !this.testing && !this.getting)
-        .onClick(() => this.pick())
-      Text(this.view.ready && !this.view.importing ? '可多选 · 逐个转写 · 导出 SRT 和 TXT' : this.view.info).fontSize(13).fontColor(muted)
-      Text(this.view.audioMode === 'temporary' ? '仅临时访问原文件 · 更改设置' :
-        (this.view.audioMode === 'keep' ? '本机保留回听' : '转写后删除回听') + ' · 每小时约 110 MiB · 更改设置')
-        .fontColor(green).fontSize(14).padding(8).onClick(() => { this.tab = '模型与设备' })
-    }.justifyContent(FlexAlign.Center).layoutWeight(1).width('100%')
+    Scroll() {
+      Column({space: this.windowHeight < 650 ? 12 : 18}) {
+        Image($r('app.media.icon')).width(86).height(86)
+        Text('把录音变成可校对的字幕').fontSize(27).fontColor(ink).fontWeight(FontWeight.Bold)
+        Text('支持 MP3、WAV、M4A、MP4、MKV、WebM 和 Opus 等格式').fontSize(15).fontColor(muted)
+        Button('选择音频或视频', { type: ButtonType.Normal }).actionStyle(true, this.canUseFiles())
+          .onClick(() => this.pick())
+        Text(this.view.ready && !this.view.importing ? '可多选 · 逐个转写 · 导出 SRT 和 TXT' : this.view.info).fontSize(13).fontColor(muted)
+        Text(this.view.audioMode === 'temporary' ? '仅临时访问原文件 · 更改设置' :
+          (this.view.audioMode === 'keep' ? '本机保留回听' : '转写后删除回听') + ' · 每小时约 110 MiB · 更改设置')
+          .fontColor(green).fontSize(14).padding(8).onClick(() => { this.tab = '模型与设备' })
+      }.width('100%').padding(16)
+    }.layoutWeight(1).width('100%')
   }
   build() {
     Column() {
       this.header()
       if (this.view.error) {
         Row({space: 8}) {
-          Text(this.view.error).fontColor(warning).fontSize(14).layoutWeight(1).maxLines(3)
+          Scroll() {
+            Text(this.view.error).fontColor(warning).fontSize(14).width('100%').copyOption(CopyOptions.LocalDevice)
+          }.layoutWeight(1).constraintSize({ maxHeight: 54 })
           if (!this.view.ready) {
             Button('重试', { type: ButtonType.Normal }).actionStyle(false, true)
               .onClick(() => {library.error = ''; this.aboutToAppear()})
@@ -808,11 +837,14 @@ struct Index {
         this.empty()
       } else {
         Row() {
-          if (this.viewport >= 790 || !this.detail) { this.queue() }
-          if (this.viewport >= 790 || this.detail) { this.editor() }
+          if (this.viewport >= splitWidth || !this.detail) { this.queue() }
+          if (this.viewport >= splitWidth || this.detail) { this.editor() }
         }.layoutWeight(1).width('100%')
       }
     }.width('100%').height('100%').backgroundColor(canvas)
-      .onAreaChange((_old: Area, now: Area) => { this.viewport = Number(now.width) })
+      .onAreaChange((_old: Area, now: Area) => {
+        this.viewport = Number(now.width)
+        this.windowHeight = Number(now.height)
+      })
   }
 }

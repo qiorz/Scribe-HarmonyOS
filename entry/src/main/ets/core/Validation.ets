@@ -135,14 +135,20 @@ export async function validate(lib: Library, progress: (s: string) => void): Pro
       try { report.checks.push(await checkMedia(dir + '/' + name, name)) }
       catch (e) { report.errors.push(name + ': ' + explain(e)) }
     }
-    for (const kind of kinds) {
+    for (const kind of kinds.concat(fields.includes('bilingual-v2') ? ['bilingual-v2'] : [])) {
       if (!fields.includes(kind)) continue
-      if (!lib.installed.includes(kind)) {
-        progress('安装校验 ' + kind)
-        try { await lib.loadPack(dir + '/' + kind + '.sjmodel') }
-        catch (e) { report.errors.push(kind + ': ' + explain(e)); continue }
+      if (kind === 'bilingual-v2') {
+        if (!lib.installed.includes('sensevoice') || !lib.installed.includes('parakeet-v2')) {
+          report.errors.push(kind + ': 缺少内置模型'); continue
+        }
+      } else {
+        if (!lib.installed.includes(kind)) {
+          progress('安装校验 ' + kind)
+          try { await lib.loadPack(dir + '/' + kind + '.sjmodel') }
+          catch (e) { report.errors.push(kind + ': ' + explain(e)); continue }
+        }
+        if (!lib.installed.includes(kind)) { report.errors.push(kind + ': 包不匹配'); continue }
       }
-      if (!lib.installed.includes(kind)) { report.errors.push(kind + ': 包不匹配'); continue }
       const samples: string[] = ['english']
       if (!kind.startsWith('parakeet-')) samples.push('chinese')
       if (kind === 'base') samples.push('silence')

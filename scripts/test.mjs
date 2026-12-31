@@ -11,7 +11,21 @@ assert.equal(preferredTrack([...tracks, {index:5,language:"en-US"}]),-1)
 assert.equal(preferredTrack([{index:3,language:""}]),3)
 assert.equal(choose("en",["base","parakeet-ultra","parakeet-v2"]),"parakeet-v2")
 assert.equal(choose("zh",["base","parakeet-v2"]),"base")
+assert.equal(choose("zh",["sensevoice","parakeet-v2"]),"sensevoice")
 assert.equal(choose("auto",["parakeet-ultra","sensevoice"]),"sensevoice")
+const firstInstall = ["sensevoice","parakeet-v2"]
+assert.equal(choose("auto",firstInstall),"bilingual-v2")
+assert.equal(choose("zh",firstInstall),"sensevoice")
+assert.equal(choose("en",firstInstall),"parakeet-v2")
+assert.equal(choose("auto",["base","sensevoice"]),"bilingual-base")
+assert.equal(choose("auto",["base","sensevoice","parakeet-v2"]),"bilingual-v2")
+assert.equal(choose("auto",["sensevoice"]),"sensevoice")
+assert.equal(choose("auto",["base"]),"base")
+assert.equal(choose("auto",["base","parakeet-v2"]),"base")
+assert.equal(choose("en",[...firstInstall,"small"]),"parakeet-v2")
+const retrack = Object.assign(new Task(), { tracks:[{index:1,language:"eng"},{index:2,language:"zho"}],actual:"parakeet-v2",fallback:"stale",v2Retry:true })
+selectTrack(retrack,2)
+assert.equal(retrack.language,"zh"); assert.equal(retrack.actual,"");assert(!retrack.v2Retry && !retrack.fallback)
 assert.equal(clock(3600000+59783,true),"01:00:59,783")
 const t = Object.assign(new Task(), {name:'Course.1.mp4', tracks})
 selectTrack(t,4)
@@ -139,7 +153,7 @@ console.log("PASS track routing, languages, timestamps, resume, no-progress guar
 const source = readFileSync(resolve(root, "entry/src/main/ets/core/Library.ets"), "utf8")
 const moduleBody = source.replace(/^import .*$/gm, "").replace(/^export /gm, "")
 const factory = stripTypeScriptTypes([
-  "export function makeLibrary(audio, native, fs, setInterval, clearInterval, Task, selectTrack, preferredTrack, kinds, choose, commit, statfs) {",
+  "export function makeLibrary(audio, native, fs, setInterval, clearInterval, Task, selectTrack, preferredTrack, kinds, choose, commit, statfs, canIUse = () => true, picker, fileUri) {",
   moduleBody, "return new Library()", "}"
 ].join("\n"))
 const { makeLibrary } = await import("data:text/javascript;base64," + Buffer.from(factory).toString("base64"))
@@ -162,6 +176,12 @@ const lib = makeLibrary(audio, native, { closeSync() { closes++ } },
 lib.open = async () => ({fd:10})
 lib.onPlayback = s => { state = s }
 const play = n => lib.listen({id:"demo"}, 1, 0, 10000, n)
+for (const missing of ["Core", "Renderer"]) {
+  const limited = makeLibrary(audio, native, {}, null, null, null, null, null, null, null, null, null,
+    cap => cap !== `SystemCapability.Multimedia.Audio.${missing}`)
+  await assert.rejects(limited.listen({id:"no-audio"}, 1, 0, 500), /不支持音频回听/)
+}
+console.log("PASS missing Audio.Core / Renderer rejected before opening media")
 const first = play(0)
 assert.equal(state.duration, 0)
 await first
@@ -274,6 +294,24 @@ assert.equal(formatBytes(0),"0 B"); assert.equal(formatBytes(1024**3),"1.00 GiB"
 assert.ok((await DiskUsage.scan({...ctx,filesDir:"/missing"})).incomplete)
 console.log("PASS sandbox storage, unchanged snapshots, linked paths, partial failures, models and history protection")
 
+// First install needs both assets; upgrading must reuse a verified local copy.
+{
+  const installed=[], opened=[], closed=[]
+  let free=2**30,kind=""
+  const api={models:()=>installed.slice(),async install(){installed.push(kind);return kind}}
+  const ctx={filesDir:"/module/files",resourceManager:{
+    async getRawFd(name){ opened.push(name);kind=name.split(".")[0];return {fd:3,offset:100,length:237431441} },
+    async closeRawFd(name){closed.push(name)}
+  }}
+  const lib=makeLibrary({},api,{},null,null,Task,selectTrack,preferredTrack,[],choose,commit,{getFreeSize:async()=>free})
+  for(const k of ["sensevoice","parakeet-v2","sensevoice","parakeet-v2"])await lib.ensureBuiltin(ctx,k)
+  assert.deepEqual(opened,["sensevoice.sjmodel","parakeet-v2.sjmodel"]);assert.deepEqual(closed,opened)
+  installed.pop();lib.installed=installed.slice();free=1024
+  await assert.rejects(lib.ensureBuiltin(ctx,"parakeet-v2"),/空间不足/);assert.deepEqual(opened,closed)
+  assert.deepEqual(installed,["sensevoice"])
+  console.log("PASS built-in installation, reuse and low-space raw FD cleanup")
+}
+
 // Exercise the actual queue, including an interrupted failure and persisted resume.
 {
   const v2 = "parakeet-v2", fast = "x90-v2"
@@ -298,6 +336,22 @@ console.log("PASS sandbox storage, unchanged snapshots, linked paths, partial fa
     q.items = [ready()]
     return {q,calls,saved,t:q.items[0]}
   }
+  for (const [lang,model,expected] of [["auto","auto","bilingual-v2"],["en","auto","parakeet-v2"],["zh","auto","sensevoice"],["auto","sensevoice","sensevoice"],["auto","base","base"]]) {
+    const a = queue(); a.t.language=lang; a.t.model=model; await a.q.run()
+    assert.deepEqual(a.calls,[[expected,0],[expected,2000],"released"])
+  }
+  const builtin = queue(); builtin.t.language="auto";builtin.q.installed=["sensevoice","parakeet-v2"];await builtin.q.run()
+  assert.equal(builtin.t.actual,"bilingual-v2");assert.equal(builtin.t.state,"done")
+  const legacyBase = queue(); legacyBase.t.language="auto";legacyBase.q.installed=["base","sensevoice"];await legacyBase.q.run()
+  assert.equal(legacyBase.t.actual,"bilingual-base");assert.equal(legacyBase.t.state,"done")
+  const old=queue(); Object.assign(old.t,{language:"auto",actual:"sensevoice",cursor:2000});await old.q.run()
+  assert.deepEqual(old.calls,[["sensevoice",2000],"released"])
+  const lost=queue(); Object.assign(lost.t,{language:"auto",actual:"bilingual-v2",cursor:2000});lost.q.installed=["base","sensevoice"];await lost.q.run()
+  assert.equal(lost.t.state,"error");assert.equal(lost.t.cursor,2000);assert.match(lost.t.error,/恢复/)
+  const back=queue(k=>k==="bilingual-v2");back.q.installed=["sensevoice",v2];back.t.language="auto";await back.q.run()
+  assert.deepEqual(back.calls,[["bilingual-v2",0],"released",["sensevoice",0],["sensevoice",2000],"released"])
+  assert.equal(back.t.actual,"sensevoice")
+  console.log("PASS language routing, explicit selection, existing tasks, missing models and same-window fallback")
   const plain = queue()
   assert.equal(plain.q.useX90,false)
   plain.q.selectX90(true); assert.equal(plain.q.useX90,false)
@@ -385,4 +439,48 @@ console.log("PASS sandbox storage, unchanged snapshots, linked paths, partial fa
   q.remove(temp); assert.equal(disk.size,0); assert.ok(!q.items.includes(temp))
   console.log("PASS picker expiry, original priority, private replay resume, relink, track change, low space and cleanup")
 }
-await import('./store/test.mjs')
+// Local pack import is the only way to add optional models.
+{
+  let selected=[], picks=0, installs=0, closed=0, free=2**31
+  const installed=new Set(["sensevoice","parakeet-v2"])
+  const picker={ DocumentSelectOptions:class {}, DocumentViewPicker:class {
+    async select(o){picks++; assert.ok(o.fileSuffixFilters[0].endsWith(".sjmodel")); assert.equal(o.maxSelectNumber,8); return selected}
+  }}
+  const uris={FileUri:class {constructor(s){if(s==="bad-uri")throw Error("失效");this.name=s}}}
+  const fs={OpenMode:{READ_ONLY:0},async open(s,mode){assert.equal(mode,0);return {fd:s}},statSync(){return {size:375485327}},closeSync(){closed++}}
+  const native={models:()=>[...installed],async install(fd,off,len,root){
+    assert.deepEqual([off,len,root],[0,0,"/test/files/models"]); installs++
+    if(fd==="bad.sjmodel")throw Error("SHA-256 校验失败")
+    const k=fd.split(".")[0];installed.add(k);return k
+  }}
+  const q=makeLibrary({},native,fs,null,null,Task,selectTrack,preferredTrack,[],choose,commit,{getFreeSize:async()=>free},undefined,picker,uris)
+  q.ctx={filesDir:"/test/files"};q.root=q.ctx.filesDir+"/models"
+  q.working=true;await q.importPacks();assert.equal(picks,0)
+  q.working=false;q.importing=true;await q.importPacks();assert.equal(picks,0)
+  q.importing=false;await q.importPacks();assert.equal(picks,1);assert.equal(q.importing,false)
+  selected=["bad-uri","small.sjmodel","bad.sjmodel","parakeet-v2.sjmodel"]
+  await q.importPacks();assert.equal(closed,3);assert.equal(installs,3);assert.match(q.info,/2\/4/);assert.match(q.error,/SHA-256/);assert.match(q.error,/失效/)
+  assert.deepEqual(q.installed,["sensevoice","parakeet-v2","small"])
+  selected=["qwen3-06.sjmodel"]; free=1;await q.importPacks();assert.match(q.error,/空间/);assert.equal(closed,4);assert.equal(installs,3)
+  free=2**31;await q.importPacks();assert.ok(q.installed.includes("qwen3-06"));assert.equal(q.error,"");assert.equal(q.importing,false);assert.equal(closed,5)
+  console.log("PASS local pack picker: busy, cancel, invalid URI, checksum, batch continuation, space, retry and FD cleanup")
+}
+
+// Model catalog: only SenseVoice + Parakeet V2 are bundled; the rest are optional.
+{
+  const source = readFileSync(resolve(root,'entry/src/main/ets/core/ModelCenter.ets'),'utf8')
+    .replace(/^import .*$/gm,'').replace(/^export /gm,'')
+  const factory = stripTypeScriptTypes(`export function make(Task, modelName, formatBytes) {\n${source}\nreturn {modelOrder,builtIn,sizeOf,modelHint,modelSourceHint,deletionBlock}\n}`)
+  const make = (await import('data:text/javascript;base64,' + Buffer.from(factory).toString('base64'))).make
+  const m = make(null, k => k, () => 'x')
+  assert.equal(m.builtIn('sensevoice'), true); assert.equal(m.builtIn('parakeet-v2'), true)
+  for (const k of ['base','small','parakeet-ultra','firered-ctc','qwen3-06','x90-v2']) assert.equal(m.builtIn(k), false)
+  assert.deepEqual(m.modelOrder.slice(0,2), ['sensevoice','parakeet-v2'])
+  assert.equal(m.sizeOf('sensevoice'), 237431441); assert.equal(m.sizeOf('parakeet-v2'), 661329245)
+  assert.match(m.modelSourceHint(), /GitHub/); assert.match(m.modelSourceHint(), /[.]sjmodel/)
+  assert.match(m.deletionBlock({installed:['sensevoice'],items:[]}, 'sensevoice'), /不可删除/)
+  assert.match(m.deletionBlock({installed:['parakeet-v2'],items:[]}, 'parakeet-v2'), /不可删除/)
+  assert.match(m.deletionBlock({installed:['sensevoice','small'],items:[{state:'ready',actual:'small',model:'auto'}]}, 'small'), /未完成/)
+  assert.equal(m.deletionBlock({installed:['sensevoice','small'],items:[]}, 'small'), '')
+  console.log('PASS model catalog: built-in SenseVoice/Parakeet V2, optional imports and removal guards')
+}

@@ -2,7 +2,7 @@ export interface AudioTrack { index: number; language: string; title: string; co
 export interface FileInfo { fingerprint: string; tracks: AudioTrack[]; }
 export interface TimedWord { startMs: number; endMs: number; text: string; }
 export interface Cue extends TimedWord { coarse: boolean; words?: TimedWord[]; }
-export interface Chunk { nextMs: number; eof: boolean; cues: Cue[]; }
+export interface Chunk { nextMs: number; eof: boolean; cues: Cue[]; englishFallback?: boolean; }
 export const probe: () => string;
 export const models: (root: string) => string[];
 export const install: (fd: number, offset: number, length: number, root: string) => Promise<string>;

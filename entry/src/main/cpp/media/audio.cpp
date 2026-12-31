@@ -10,6 +10,7 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+#include <libavutil/avstring.h>
 #include <libavutil/common.h>
 #include <libavutil/opt.h>
 #include <libswresample/swresample.h>
@@ -129,6 +130,7 @@ class Output {
     AVChannelLayout layout{};
     int inputRate = 0, format = -1;
     int64_t cursor = AV_NOPTS_VALUE;
+    int64_t endSample = INT64_MAX;
     std::vector<float> samples;
 
     bool convert(const AVFrame* frame) {
@@ -138,6 +140,9 @@ class Output {
         auto* dst = reinterpret_cast<uint8_t*>(samples.data());
         int count = check(swr_convert(swr, &dst, capacity, frame ? frame->extended_data : nullptr, n),
                           "Resample audio");
+        if (endSample != INT64_MAX) {
+            count = static_cast<int>(std::clamp<int64_t>(av_sat_sub64(endSample, cursor), 0, count));
+        }
         int skip = static_cast<int>(std::clamp<int64_t>(av_sat_sub64(first, cursor), 0, count));
         int64_t start = av_sat_add64(cursor, skip);
         cursor = av_sat_add64(cursor, count);
@@ -156,7 +161,7 @@ public:
 
     bool finish() { return !swr || convert(nullptr); }
 
-    bool push(AVFrame* frame) {
+    bool push(AVFrame* frame, bool partialTail) {
         int64_t pts = frame->best_effort_timestamp;
         if (pts != AV_NOPTS_VALUE) {
             pts = av_sat_sub64(av_rescale_q(pts, clock, sampleTime), origin);
@@ -182,6 +187,14 @@ public:
             check(swr_init(swr), "Initialize resampler");
             if (pts != AV_NOPTS_VALUE) cursor = pts;
             if (cursor == AV_NOPTS_VALUE) cursor = 0;
+        }
+        // A seek changes the resampler phase. Bound both this frame and its drain
+        // by the same absolute end, not by rounding the remaining duration.
+        endSample = INT64_MAX;
+        if (partialTail) {
+            frame->nb_samples = static_cast<int>(frame->duration);
+            const int64_t end = av_sat_add64(frame->pts, frame->duration);
+            endSample = av_sat_sub64(av_rescale_q_rnd(end, clock, sampleTime, AV_ROUND_UP), origin);
         }
         return convert(frame);
     }
@@ -238,6 +251,8 @@ void detail::decodeSamples(int fd, int trackIndex, int64_t fromMs, const Emit& e
     check(avcodec_parameters_to_context(ctx.get(), stream->codecpar), "Read audio parameters");
     ctx->pkt_timebase = stream->time_base;
     check(avcodec_open2(ctx.get(), codec, nullptr), "Open audio codec");
+    const bool movAac = stream->codecpar->codec_id == AV_CODEC_ID_AAC &&
+                        av_match_name("mov", input->fmt->iformat->name);
     Output output(emit, fromMs, input->originUs(), stream->time_base);
     auto decode = [&](const AVPacket* pkt) {
         check(avcodec_send_packet(ctx.get(), pkt), "Send audio packet");
@@ -245,7 +260,16 @@ void detail::decodeSamples(int fd, int trackIndex, int64_t fromMs, const Emit& e
             int ret = avcodec_receive_frame(ctx.get(), frame.get());
             if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) return true;
             check(ret, "Decode audio");
-            if (!output.push(frame.get())) return false;
+            // MOV may present only part of the final AAC frame. Trim before resampling
+            // only when the sample clock, frame duration and track end agree exactly.
+            // Track duration alone can be estimated and does not include a delayed start.
+            const bool partialTail = movAac && stream->time_base.num == 1 &&
+                stream->time_base.den == frame->sample_rate &&
+                stream->start_time != AV_NOPTS_VALUE && frame->pts != AV_NOPTS_VALUE &&
+                frame->pts == frame->best_effort_timestamp && frame->duration > 0 &&
+                frame->duration < frame->nb_samples && frame->duration <= stream->duration &&
+                av_sat_sub64(frame->pts, stream->start_time) == stream->duration - frame->duration;
+            if (!output.push(frame.get(), partialTail)) return false;
             av_frame_unref(frame.get());
         }
     };

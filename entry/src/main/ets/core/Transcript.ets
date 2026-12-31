@@ -4,11 +4,13 @@ import type { Subtitle } from './Layout'
 
 export const kinds: string[] = ['base', 'sensevoice', 'parakeet-ultra', 'parakeet-v2', 'firered-ctc', 'qwen3-06', 'small']
 export const labels: string[] = ['Whisper Base', 'SenseVoice Small', 'Parakeet Ultra', 'Parakeet V2', 'FireRedASR2 CTC', 'Qwen3-ASR 0.6B', 'Whisper Small']
-export const roles: string[] = ['内置 · 多语言', '快速 · 中英粤日韩', '英文优先 · 不含中文', '仅英语', '中文增强 · 支持英语', '中英混合 · 人声区间粗对齐', '多语言对照']
+export const roles: string[] = ['可选 · 多语言', '内置 · 中文优先', '可选 · 英语另一版本', '内置 · 纯英语', '可选 · 中文增强', '可选 · 中英混合', '可选 · 多语言对照']
 export const langs: string[] = ['auto', 'en', 'zh']
 export const langNames: string[] = ['自动 / 中英混合', '英语', '中文']
 
 export function modelName(kind: string): string {
+  if (kind === 'bilingual-base') return '中英分段 · SenseVoice + Base'
+  if (kind === 'bilingual-v2') return '中英分段 · SenseVoice + V2'
   return kind === 'auto' ? '智能选择' : labels[kinds.indexOf(kind)] || kind
 }
 
@@ -25,9 +27,12 @@ export function trackLanguage(t: AudioTrack): string {
 }
 
 export function choose(language: string, installed: string[]): string {
-  let candidates: string[] = ['sensevoice', 'qwen3-06', 'small']
-  if (language === 'en') candidates = ['parakeet-v2', 'parakeet-ultra', 'small']
-  if (language === 'zh') candidates = ['sensevoice', 'firered-ctc', 'qwen3-06', 'small']
+  // Composite routes are internal queue state, not importable model IDs.
+  if (language === 'auto' && installed.includes('sensevoice') && installed.includes('parakeet-v2')) return 'bilingual-v2'
+  if (language === 'auto' && installed.includes('sensevoice') && installed.includes('base')) return 'bilingual-base'
+  let candidates: string[] = ['sensevoice', 'qwen3-06', 'small', 'base']
+  if (language === 'en') candidates = ['parakeet-v2', 'parakeet-ultra', 'small', 'base']
+  if (language === 'zh') candidates = ['sensevoice', 'firered-ctc', 'qwen3-06', 'small', 'base']
   return candidates.find((s: string) => installed.includes(s)) ?? 'base'
 }
 
@@ -69,6 +74,9 @@ export function rowsFor(t: Task): Subtitle[] {
 
 export function selectTrack(t: Task, index: number): void {
   if (t.cursor > 0) throw new Error('切换音轨需新建任务')
+  t.actual = ''
+  t.fallback = ''
+  t.v2Retry = false
   t.track = index
   const current = t.tracks.find((a: AudioTrack) => a.index === index)
   t.duration = current?.durationMs ?? 0

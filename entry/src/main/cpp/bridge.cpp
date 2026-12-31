@@ -89,6 +89,7 @@ struct Job {
                 napi_set_element(e,list,i++,row);
             }
             put(e,v,"cues",list);number(e,v,"nextMs",block.nextMs);boolean(e,v,"eof",block.eof);
+            if (block.englishFallback) boolean(e,v,"englishFallback",true);
         }
         return v;
     }

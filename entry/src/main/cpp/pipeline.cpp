@@ -103,6 +103,50 @@ int split(const Audio& audio, const std::vector<Span>& spans) {
     }
     return cut;
 }
+
+// The WSYue model may emit <|yue|> even for English. Only retry a whole
+// speech region with unambiguous Latin output; never drop the Chinese half
+// of a mixed utterance by passing it through an English-only recognizer.
+bool englishCandidate(const std::vector<Cue>& cues) {
+    int letters=0;
+    for (const auto &cue:cues) {
+        for (unsigned char c:cue.text) {
+            if (c>=128) return false;
+            if ((c>='A' && c<='Z') || (c>='a' && c<='z')) ++letters;
+        }
+    }
+    return letters>=2;
+}
+
+// Finish the first pass before switching models: only one recognizer is
+// resident, and all retries share the same PCM and original VAD boundaries.
+bool refineEnglish(const Audio& audio, const std::vector<Span>& spans,
+                   std::vector<std::vector<Cue>>& results, const std::string& root,
+                   const std::string& model, int threads) {
+    bool failed=false;
+    for (size_t i=0;i<results.size();++i) {
+        if (!englishCandidate(results[i])) continue;
+        const Span part=spans[i];
+        try {
+            auto &english=session(root,model,"en",threads).engine;
+            auto replacement=english.decode(audio.samples.data()+part.first,part.last-part.first);
+            int64_t end=0;
+            const auto duration=(part.last-part.first+15)/16;
+            bool valid=englishCandidate(replacement);
+            for (const auto &c:replacement) {
+                if (c.startMs<end || c.endMs<=c.startMs || c.endMs>duration) valid=false;
+                end=c.endMs;
+            }
+            if (valid) results[i]=std::move(replacement);
+            else failed=true;
+        } catch (const std::exception&) {
+            // Preserve first-pass text, including all still pending regions.
+            active.reset();
+            return true;
+        }
+    }
+    return failed;
+}
 } // namespace
 
 void releaseEngine() { std::lock_guard<std::mutex> lock(mutex); active.reset(); }
@@ -111,32 +155,39 @@ Chunk recognize(int fd,int track,int64_t fromMs,const std::string &root,const st
     std::lock_guard<std::mutex> lock(mutex);
     auto audio=readWindow(fd,track,fromMs,kind=="qwen3-06"?12000:23500);
     if(audio.samples.empty()) return {fromMs,true,{}};
-    auto &s=session(root,kind,lang,threads);
-    auto spans=speech(audio.samples,s.vad);
-    auto stop=split(audio,spans);
-    Chunk block{audio.start+(stop+15)/16, audio.eof,{}};
-#ifdef SCRIBE_X90
+    const bool bilingual=kind=="bilingual-base" || kind=="bilingual-v2";
+    std::vector<Span> spans;
     std::vector<std::vector<Cue>> decoded;
-    size_t index=0;
-    if (s.hybrid) {
-        std::vector<x90cpu::Segment> parts;
-        for (auto region:spans) {
-            int count=std::min(stop,region.last)-region.first;
-            if (count>0) parts.push_back({audio.samples.data()+region.first,static_cast<size_t>(count)});
-        }
-        // Do not let any partial result escape if one VAD region fails.
-        decoded=s.hybrid->decode(parts);
-    }
-#endif
-    for (auto region:spans) {
-        region.last=std::min(stop,region.last);
-        if(region.first>=region.last) continue;
-        auto cues=
+    int stop;
+    {
+        auto &s=bilingual ? session(root,"sensevoice","auto",threads) : session(root,kind,lang,threads);
+        spans=speech(audio.samples,s.vad);
+        stop=split(audio,spans);
+        while (!spans.empty() && spans.back().first>=stop) spans.pop_back();
+        if (!spans.empty()) spans.back().last=std::min(stop,spans.back().last);
 #ifdef SCRIBE_X90
-            s.hybrid ? std::move(decoded.at(index++)) :
+        if (s.hybrid) {
+            std::vector<x90cpu::Segment> parts;
+            for (auto part:spans) {
+                parts.push_back({audio.samples.data()+part.first,static_cast<size_t>(part.last-part.first)});
+            }
+            decoded=s.hybrid->decode(parts);
+        } else
 #endif
-            s.engine.decode(audio.samples.data()+region.first,region.last-region.first);
-        for(auto &cue:cues) {
+        {
+            for (auto part:spans) {
+                decoded.push_back(s.engine.decode(audio.samples.data()+part.first,part.last-part.first));
+            }
+        }
+    }
+    Chunk block{audio.start+(stop+15)/16, audio.eof,{}};
+    if (bilingual) {
+        block.englishFallback=refineEnglish(audio,spans,decoded,root,
+            kind=="bilingual-v2" ? "parakeet-v2" : "base",threads);
+    }
+    for (size_t i=0;i<spans.size();++i) {
+        const auto region=spans[i];
+        for(auto &cue:decoded.at(i)) {
             cue.startMs+=audio.start+region.first/16; cue.endMs+=audio.start+region.first/16;
             cue.endMs=std::min(cue.endMs,block.nextMs);
             for (auto &word : cue.words) {

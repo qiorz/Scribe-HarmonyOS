@@ -1,4 +1,9 @@
-param([Parameter(Mandatory)][string]$Stage,[switch]$Init,[switch]$SyncOnly,[switch]$Clean,[ValidateSet("release","debug")][string]$Mode="release")
+param([Parameter(Mandatory)][string]$Stage,[switch]$Init,[switch]$SyncOnly,[switch]$OmitLocalPolicy,[switch]$Clean,[ValidateSet("release","debug")][string]$Mode="release")
+$exclude = @('oh-package-lock.json5')
+if ($OmitLocalPolicy) {
+    if (!$SyncOnly -or !$Init -or (Test-Path -LiteralPath $Stage)) {throw 'Hosted privacy requires a new sync-only stage'}
+    $exclude += @('privacy.txt', 'usage.txt')
+}
 $ErrorActionPreference="Stop"
 $ide=if ($env:DEVECO_HOME){$env:DEVECO_HOME}else{'C:\Program Files\Huawei\DevEco Studio'}
 $env:DEVECO_SDK_HOME="$ide\sdk"
@@ -14,7 +19,7 @@ if (!(Test-Path $marker)) {
 }
 if ((Get-Content $marker -Raw).Trim() -ne $root) {throw 'Wrong staging directory'}
 foreach($dir in @("hvigor","AppScope","entry")){
-    & robocopy "$root\$dir" "$Stage\$dir" /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP /XD build .cxx .hvigor oh_modules /XF oh-package-lock.json5 | Out-Null
+    & robocopy "$root\$dir" "$Stage\$dir" /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP /XD build .cxx .hvigor oh_modules /XF @exclude | Out-Null
     if($LASTEXITCODE -ge 8){throw "Sync failed: $dir"}
 }
 Copy-Item "$root\hvigorfile.ts","$root\oh-package.json5" $Stage

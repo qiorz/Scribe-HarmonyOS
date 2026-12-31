@@ -62,8 +62,29 @@ static void publicFixtures() {
     }
 }
 
+static void verifyAacTail(const char* path, int duration) {
+    int fd = openMedia(path);
+    const auto list = scribe::tracks(fd);
+    assert(list.size() == 1 && list[0].durationMs == duration && list[0].codec == "aac");
+    for (int from : {0, duration - 1300, 2345, duration - 1, duration, duration + 1}) {
+        int64_t total = 0;
+        scribe::detail::decodeSamples(fd, 0, from, [&](const float*, int n, int64_t sample) {
+            assert(n > 0 && sample == 16 * from + total);
+            total += n;
+            return true;
+        });
+        const int expected = from >= duration ? 0 : (duration - from) * 16;
+        std::printf("AAC from=%d samples=%lld expected=%d\n", from, (long long)total, expected);
+        assert(total == expected && lseek(fd, 0, SEEK_CUR) == 7);
+    }
+    close(fd);
+    std::puts("PASS AAC final partial frame, seek and EOF");
+}
+
 int main() {
     std::setbuf(stdout, nullptr);
+    verifyAacTail("short-tail.m4a", 3009);
+    verifyAacTail("resample-tail.m4a", 3010);
     if (access("../../fixtures/dual.mp4", R_OK) == 0) publicFixtures();
     int fd = openMedia("dual.mkv");
     auto list = scribe::tracks(fd);
