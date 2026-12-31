@@ -4,7 +4,7 @@
 
 永久免费，不含广告、订阅、内购或账号登录。原创代码采用 MIT；第三方组件和模型遵守各自许可。客服与隐私请求请发至 2038148424@qq.com，不要把私人数据提交到公开工单。
 
-[下载版本与离线模型](https://github.com/qiorz/Scribe-HarmonyOS/releases/latest) · [隐私政策](PRIVACY.md) · [第三方许可](NOTICE.md) · [反馈问题](https://github.com/qiorz/Scribe-HarmonyOS/issues)
+[下载版本与离线模型](https://github.com/qiorz/Scribe-HarmonyOS/releases/latest) · [隐私政策](PRIVACY.md) · [最终用户协议及服务政策](https://qiorz.github.io/Scribe-HarmonyOS/user-agreement.html) · [第三方许可](NOTICE.md) · [反馈问题](https://github.com/qiorz/Scribe-HarmonyOS/issues)
 
 ## 0.2.0 · 内置中英双模型，模型从 GitHub 本地导入
 
