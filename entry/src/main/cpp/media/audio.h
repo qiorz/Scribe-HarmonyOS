@@ -13,7 +13,7 @@ struct Track {
 };
 
 // The seekable file descriptor remains owned by the caller; its offset is unchanged.
-std::vector<Track> tracks(int fd);
+std::vector<Track> tracks(int fd, std::string* container = nullptr);
 
 // Exclusively create a mono PCM WAV; reopen it with stream index 0.
 void cacheAudio(int fd, int trackIndex, const std::string& path);

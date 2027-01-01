@@ -4,7 +4,10 @@ import { common } from '@kit.AbilityKit'
 import { audio } from '@kit.AudioKit'
 import { util } from '@kit.ArkTS'
 import { onlineNpu, projection } from './Projection'
-import { Task, choose, selectTrack, preferredTrack, commit, documents, kinds } from './Transcript'
+import { Task, choose, selectTrack, preferredTrack, commit, documents, kinds, normalizeTaskLanguage } from './Transcript'
+import { expectedContainer, mediaFilter } from './MediaFormats'
+
+interface NativeError extends Error { code?: string }
 
 export function explain(cause: Object): string {
   return (cause as Error).message || '操作未完成，请重试'
@@ -175,12 +178,15 @@ export class Library {
     const name = kind + '.sjmodel'
     const raw = await context.resourceManager.getRawFd(name)
     try {
-      if (await statfs.getFreeSize(context.filesDir) < raw.length + 64 * 1024 * 1024) {
+      // VAD may only need a checksum read. Do not lock out existing tasks on low storage.
+      if (kind !== 'vad' && await statfs.getFreeSize(context.filesDir) < raw.length + 64 * 1024 * 1024) {
         throw new Error('可用空间不足，请清理存储后重启应用')
       }
       const installed = await native.install(raw.fd, raw.offset, raw.length, this.root)
       if (installed !== kind) throw new Error('内置模型与清单不符')
     } finally { await context.resourceManager.closeRawFd(name) }
+    // VAD is verified on each launch and deliberately absent from the user model list.
+    if (kind === 'vad') return
     this.installed = native.models(this.root)
     if (!this.installed.includes(kind)) throw new Error('内置模型未能通过校验')
   }
@@ -188,7 +194,6 @@ export class Library {
   async init(context: common.UIAbilityContext): Promise<void> {
     this.ctx = context
     this.debug = context.applicationInfo.debug
-    this.root = context.filesDir + '/models'
     if (context.applicationInfo.debug) {
       this.validationDir = context.getApplicationContext().filesDir + '/validation'
       if (!fs.accessSync(this.validationDir)) fs.mkdirSync(this.validationDir, true)
@@ -220,6 +225,7 @@ export class Library {
           !t.cues.every((c: Cue) => typeof c.text === 'string' && Number.isFinite(c.startMs) && Number.isFinite(c.endMs)) ||
           (t.track >= 0 && !t.tracks.some((a: AudioTrack) => a.index === t.track))) throw new Error('不完整')
         if (t.state === 'running') t.state = 'ready'
+        normalizeTaskLanguage(t)
         if (!t.audioMode) t.audioMode = 'temporary'
         if (t.replayFingerprint && !fs.accessSync(this.replayPath(t))) {
           t.replayFingerprint = undefined; t.replayBytes = undefined; t.replayTrack = undefined
@@ -245,18 +251,24 @@ export class Library {
     }
     this.items = loaded
     this.onChange()
-    this.installed = native.models(this.root)
-    await this.ensureBuiltin(context, 'sensevoice')
-    try { await this.ensureBuiltin(context, 'parakeet-v2') } catch (err) {
-      // A failed upgrade must not prevent access to existing tasks or SenseVoice.
-      this.error = (this.error ? this.error + '\n' : '') + '内置 Parakeet V2 未就绪，英语识别可能不可用：' + explain(err)
-    }
+    await this.prepareModels(context, context.filesDir + '/models')
     this.initialized = true
     this.info = '本地处理 · 文件不上传'
     this.onChange()
   }
 
-  private get context(): common.UIAbilityContext {
+  async prepareModels(context: common.UIAbilityContext, root: string): Promise<void> {
+    this.root = root
+    this.installed = native.models(this.root)
+    await this.ensureBuiltin(context, 'vad')
+    await this.ensureBuiltin(context, 'sensevoice')
+    try { await this.ensureBuiltin(context, 'parakeet-v2') } catch (err) {
+      // A failed upgrade must not prevent access to existing tasks or SenseVoice.
+      this.error = (this.error ? this.error + '\n' : '') + '内置 Parakeet V2 未就绪，英语识别可能不可用：' + explain(err)
+    }
+  }
+
+  get context(): common.UIAbilityContext {
     if (!this.ctx) throw new Error('应用尚未就绪')
     return this.ctx
   }
@@ -297,10 +309,13 @@ export class Library {
   }
 
   async add(uri: string, replace?: Task): Promise<Task> {
+    const name = uri.startsWith('file://') ? new fileUri.FileUri(uri).name : uri.slice(uri.lastIndexOf('/') + 1)
+    const expected = expectedContainer(name)
     const file = await fs.open(uri, fs.OpenMode.READ_ONLY)
     let source: FileInfo
     try { source = await native.inspectFile(file.fd) } finally { fs.closeSync(file) }
-    if (!source.tracks.length) throw new Error('没有可用音轨')
+    if (source.container !== expected) throw new Error('文件内容与后缀不符，请选择原文件或转换格式后重试')
+    if (!source.tracks.length) throw new Error('没有可解码的音轨，请检查文件或转为 PCM WAV 后重试')
     if (replace && replace.fingerprint !== source.fingerprint) {
       throw new Error('文件内容与原任务不一致，请重新选择')
     }
@@ -310,7 +325,7 @@ export class Library {
       do {
         t.id = `${Date.now()}-${(this.nextId++).toString().padStart(4, '0')}`
       } while (this.replayDir && (fs.accessSync(this.path(t)) || fs.accessSync(this.path(t) + '.part') || fs.accessSync(this.replayPath(t))))
-      t.name = uri.startsWith('file://') ? new fileUri.FileUri(uri).name : uri.slice(uri.lastIndexOf('/') + 1)
+      t.name = name
       t.fingerprint = source.fingerprint
       t.tracks = source.tracks
       selectTrack(t, preferredTrack(t.tracks))
@@ -343,13 +358,14 @@ export class Library {
   private async pickFiles(replace?: Task): Promise<string> {
     const options = new picker.DocumentSelectOptions()
     options.maxSelectNumber = replace ? 1 : 100
-    options.fileSuffixFilters = ['音视频|.mp4,.mkv,.webm,.mp3,.flac,.ogg,.opus,.aac,.wav,.m4a,.mov,.m4v,.mka,.ts', '所有文件|.*']
+    options.fileSuffixFilters = [mediaFilter]
     const list = await new picker.DocumentViewPicker(this.context).select(options)
+    if (list.length) this.error = ''
     let last = ''
     const failed: string[] = []
-    for (const path of list) {
-      try { last = (await this.add(path, replace)).id }
-      catch (e) { failed.push(new fileUri.FileUri(path).name + '：' + explain(e)) }
+    for (let i = 0; i < list.length; i++) {
+      try { last = (await this.add(list[i], replace)).id }
+      catch (e) { failed.push(`第 ${i + 1} 个文件：` + explain(e)) }
     }
     if (failed.length) this.error = failed.join('；')
     return last
@@ -361,7 +377,7 @@ export class Library {
     this.onChange()
     try {
       const opt = new picker.DocumentSelectOptions()
-      opt.fileSuffixFilters = ['声笺离线模型|.sjmodel', '所有文件|.*']
+      opt.fileSuffixFilters = ['声笺离线模型|.sjmodel']
       opt.maxSelectNumber = 8
       const list = await new picker.DocumentViewPicker(this.context).select(opt)
       if (!list.length) return
@@ -372,6 +388,7 @@ export class Library {
         let name = `第 ${completed + failures.length + 1} 个模型包`
         try {
           name = new fileUri.FileUri(file).name || name
+          if (!name.toLowerCase().endsWith('.sjmodel')) throw new Error('请选择 .sjmodel 离线模型包')
           this.info = '校验并安装 ' + name
           this.onChange()
           await this.loadPack(file)
@@ -400,19 +417,13 @@ export class Library {
   }
 
   async process(t: Task): Promise<void> {
+    normalizeTaskLanguage(t)
     t.state = 'running'
     t.error = ''
     if (!t.actual) {
       t.actual = t.model === 'auto' ? choose(t.language, this.installed) : t.model
     }
-    const bilingual = t.actual === 'bilingual-base' || t.actual === 'bilingual-v2'
-    if (bilingual) {
-      if (!this.installed.includes('sensevoice') ||
-        (t.actual === 'bilingual-base' && !this.installed.includes('base')) ||
-        (t.actual === 'bilingual-v2' && !this.installed.includes('parakeet-v2'))) {
-        throw new Error('请先恢复中英分段所需的模型，再继续转写')
-      }
-    } else if (!kinds.includes(t.actual) || !this.installed.includes(t.actual)) {
+    if (!kinds.includes(t.actual) || !this.installed.includes(t.actual)) {
       throw new Error('请先在模型中心安装所选模型')
     }
     this.save(t)
@@ -437,6 +448,8 @@ export class Library {
         try {
           block = await native.recognize(file.fd, input.track, t.cursor, this.root, route, t.language, this.threads)
         } catch (e) {
+          // Changing recognizers cannot repair a failed media read or decode.
+          if ((e as NativeError).code === 'SCRIBE_MEDIA') throw e as Error
           if (accelerated) {
             // No cursor advance on a native error. Release before allocating the V2 CPU encoder.
             this.useX90 = false
@@ -448,16 +461,14 @@ export class Library {
             await native.release()
             continue
           }
-          const fallback = bilingual ? 'sensevoice' : (this.installed.includes('base') ? 'base' : '')
-          if (experimental || retryV2 || t.x90Used || t.actual === 'base' || t.actual === 'sensevoice' || !fallback) throw e as Error
-          t.fallback = (bilingual ? '中英分段' : t.actual) + ' 失败，当前片段改用 ' + (fallback === 'sensevoice' ? 'SenseVoice' : 'Whisper Base') + '：' + explain(e)
-          t.actual = fallback
+          if (experimental || retryV2 || t.x90Used || t.actual === 'base' || t.actual === 'sensevoice' || !this.installed.includes('base')) throw e as Error
+          t.fallback = t.actual + ' 失败，当前片段改用 Whisper Base：' + explain(e)
+          t.actual = 'base'
           this.save(t)
           await native.release()
           continue
         }
         // Storage or layout errors must not trigger a second decode of the window.
-        if (block.englishFallback) t.fallback = '部分英文片段未能复识，已保留首遍结果，请回听核对。'
         commit(t, block, Date.now() - begin)
         if (accelerated) {
           t.x90Used = true

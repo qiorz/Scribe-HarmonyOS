@@ -4,7 +4,8 @@ import { hidebug, hilog } from '@kit.PerformanceAnalysisKit'
 import native, { Cue } from 'libscribe.so'
 import { Library, explain, writeFile } from './Library'
 import { checkEncoder, EncoderRun } from './EncoderCheck'
-import { Task, commit, documents, preferredTrack, kinds } from './Transcript'
+import { Task, choose, commit, documents, preferredTrack, kinds } from './Transcript'
+import { expectedContainer, mediaFilter } from './MediaFormats'
 
 class Run {
   sample: string = ''
@@ -54,12 +55,15 @@ async function checkMedia(path: string, name: string): Promise<string> {
 
 async function measure(lib: Library, dir: string, run: Run, progress: (s: string) => void): Promise<void> {
   const t = new Task()
+  const name = run.sample.includes('.') ? run.sample : run.sample + '.wav'
   t.name = run.sample + '-' + run.model + '.wav'
-  const file = await fs.open(dir + '/' + run.sample + '.wav', fs.OpenMode.READ_ONLY)
+  const file = await fs.open(dir + '/' + name, fs.OpenMode.READ_ONLY)
   try {
-    const track = preferredTrack((await native.inspectFile(file.fd)).tracks)
+    const source = await native.inspectFile(file.fd)
+    if (source.container !== expectedContainer(name)) throw new Error('容器不符：' + source.container)
+    const track = preferredTrack(source.tracks)
     if (track < 0) throw new Error('无音轨')
-    const lang = run.sample === 'chinese' ? 'zh' : 'en'
+    const lang = name.startsWith('chinese.') ? 'zh' : 'en'
     const begin = Date.now()
     while (t.state !== 'done') {
       progress(`${run.sample} · ${run.model} · ${Math.round(t.cursor / 1000)} 秒`)
@@ -117,6 +121,25 @@ export async function validate(lib: Library, progress: (s: string) => void): Pro
     const log = dir + '/out/report.json'
     report.accelerator = '常规识别批次不启动加速测试'
     writeFile(log, JSON.stringify(report), true)
+    if (fields.includes('fresh-media')) {
+      // Exercise the same first-install path without reusing or deleting personal models.
+      const fresh = new Library()
+      try {
+        await fresh.prepareModels(lib.context, dir + '/out/models')
+        if (fresh.installed.length !== 2 || !fresh.installed.includes('sensevoice') || !fresh.installed.includes('parakeet-v2')) {
+          throw new Error('内置模型不完整或混入可选模型')
+        }
+        const samples = mediaFilter.split('|')[1].split(',').map((suffix: string) => 'english' + suffix)
+        for (const sample of samples.concat(['chinese.wav', 'chinese.flac'])) {
+          const run = new Run()
+          run.sample = sample
+          run.model = choose(sample.startsWith('chinese.') ? 'zh' : 'en', fresh.installed)
+          report.runs.push(run)
+          try { await measure(fresh, dir, run, progress) } catch (e) { run.error = explain(e) }
+          writeFile(log, JSON.stringify(report), true)
+        }
+      } catch (e) { report.errors.push('fresh-media: ' + explain(e)) }
+    }
     if (fields.includes('encoder')) {
       progress('验证 NNRt 算子…')
       try { report.accelerator = await lib.testAccel() }
@@ -135,20 +158,14 @@ export async function validate(lib: Library, progress: (s: string) => void): Pro
       try { report.checks.push(await checkMedia(dir + '/' + name, name)) }
       catch (e) { report.errors.push(name + ': ' + explain(e)) }
     }
-    for (const kind of kinds.concat(fields.includes('bilingual-v2') ? ['bilingual-v2'] : [])) {
+    for (const kind of kinds) {
       if (!fields.includes(kind)) continue
-      if (kind === 'bilingual-v2') {
-        if (!lib.installed.includes('sensevoice') || !lib.installed.includes('parakeet-v2')) {
-          report.errors.push(kind + ': 缺少内置模型'); continue
-        }
-      } else {
-        if (!lib.installed.includes(kind)) {
-          progress('安装校验 ' + kind)
-          try { await lib.loadPack(dir + '/' + kind + '.sjmodel') }
-          catch (e) { report.errors.push(kind + ': ' + explain(e)); continue }
-        }
-        if (!lib.installed.includes(kind)) { report.errors.push(kind + ': 包不匹配'); continue }
+      if (!lib.installed.includes(kind)) {
+        progress('安装校验 ' + kind)
+        try { await lib.loadPack(dir + '/' + kind + '.sjmodel') }
+        catch (e) { report.errors.push(kind + ': ' + explain(e)); continue }
       }
+      if (!lib.installed.includes(kind)) { report.errors.push(kind + ': 包不匹配'); continue }
       const samples: string[] = ['english']
       if (!kind.startsWith('parakeet-')) samples.push('chinese')
       if (kind === 'base') samples.push('silence')

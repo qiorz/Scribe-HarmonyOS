@@ -2,6 +2,21 @@ import { common } from '@kit.AbilityKit'
 import { privacyManager } from '@kit.AppGalleryKit'
 import { url } from '@kit.ArkTS'
 
+export const startPage: string = 'pages/PrivacyStart'
+
+export function hasPrivacyConsent(): boolean {
+  try {
+    const results = privacyManager.getAppPrivacyResult()
+    return results.some((item: privacyManager.AppPrivacyResult) =>
+      item.type === privacyManager.AppPrivacyType.PRIVACY_AGREEMENT) &&
+      results.every((item: privacyManager.AppPrivacyResult) =>
+        item.result === privacyManager.AppPrivacyResultType.FULL_MODE_AGREED)
+  } catch {
+    // Missing service, delayed provisioning and query errors must not enable business code.
+    return false
+  }
+}
+
 export const privacyLabel: string = '隐私政策（通过系统打开）'
 export const usageLabel: string = '用户协议（通过系统打开）'
 

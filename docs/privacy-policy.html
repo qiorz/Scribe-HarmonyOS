@@ -6,7 +6,7 @@ color:#183b40;overflow-wrap:anywhere}h1,h2{line-height:1.4;color:#0d444b}
 h2{margin-top:1.8em;font-size:1.24em}h1{border-top:6px solid #0a806e;padding-top:1em}
 </style></head><body><main>
 <h1>声笺离线转写隐私政策</h1>
-<p>发布者：肖天彤（qiorz（https://github.com/qiorz））　·　更新日期：2026 年 12 月 31 日　·　适用版本：声笺离线转写 0.2.0，自该版本发布之日起生效</p>
+<p>发布者：肖天彤（qiorz（https://github.com/qiorz））　·　更新日期：2027 年 1 月 1 日　·　适用版本：声笺离线转写 0.2.3，自该版本发布之日起生效</p>
 <p>本政策适用于肖天彤（qiorz（https://github.com/qiorz））发布的声笺离线转写（Scribe，以下简称“声笺”）鸿蒙平板和鸿蒙电脑（PC/2in1）应用，不代表其他人修改、签名或重新分发的版本。</p>
 <p>转写、回听、校对和导出均在你的设备上完成。声笺不将你的音视频、字幕或转写任务上传给发布者或模型提供方。 应用不要求注册或登录，不接入广告、用户行为分析或第三方崩溃统计服务。不向模型提供方发送内容用于训练。</p>
 <h2>1. 选择文件与本地处理</h2>
@@ -21,7 +21,7 @@ h2{margin-top:1.8em;font-size:1.24em}h1{border-top:6px solid #0a806e;padding-top
 <p>• 仅临时访问：不另存音轨。授权失效后，续转或回听需要重新关联原件。</p>
 <p>设置对后续导入和没有副本时的重新关联生效，不会自动清除已有副本。三种模式都会保留任务和字幕，直到你删除。</p>
 <h2>3. 模型、下载与第三方服务</h2>
-<p>• 内置的 SenseVoiceSmall 与 Parakeet V2 在设备上完成识别。智能选择先由 SenseVoiceSmall 分段，再对疑似纯英文片段使用 Parakeet V2 复识。应用不申请联网权限，不自动下载模型，也不会上传音视频、字幕、文件名或任务。</p>
+<p>• 内置 Silero VAD 在设备上检测语音片段。按所选语言匹配模型时，中文优先使用 SenseVoiceSmall，英文优先使用 Parakeet V2。应用不申请联网权限，不自动下载模型，也不会上传音视频、字幕、文件名或任务。</p>
 <p>• 其他可选模型（Whisper Base、Whisper Small、Parakeet Ultra、FireRedASR2 CTC、Qwen3-ASR 0.6B）由 GitHub Releases 单独发布。点击「打开 GitHub 下载更多模型」时，系统浏览器或你选择的其他工具会访问 GitHub；访问仓库、下载附件或提交工单时，GitHub 按其隐私声明（https://docs.github.com/zh/site-policy/privacy-policies/github-general-privacy-statement）处理请求信息。你下载 ZIP、解压后通过系统文件选择器选择 .sjmodel，声笺在本机核对长度与 SHA-256，仅将符合清单的模型安装到应用私有目录；不会把所选文件、音视频或字幕发送给 GitHub 或开发者。你也可以不访问 GitHub，只用内置模型。</p>
 <p>• FFmpeg（FFmpeg 项目）在本机解码选中的音轨；sherpa-onnx（k2-fsa）、ONNX Runtime（微软）在本机使用模型对音频片段进行识别。系统 MindSpore Lite 可用于设备推理测试或支持的加速任务。这些本地计算不需要向组件提供方提交文件。推理在设备上进行，不调用在线语音识别服务。</p>
 <p>• 如果使用云盘、系统备份与迁移、第三方文件提供方或同步目录，相关文件可能由对应服务处理。请自行核对服务设置及隐私条款。</p>

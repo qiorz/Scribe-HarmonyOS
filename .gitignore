@@ -15,6 +15,7 @@
 *.weights
 *.so
 *.sjmodel
+!entry/src/main/resources/rawfile/vad.sjmodel
 *.a
 *.pack
 fixtures/

@@ -100,3 +100,37 @@ def short_aac(rate, length, config):
 
 (root / "short-tail.m4a").write_bytes(short_aac(16000, 47 * 1024 + 16, "1408"))
 (root / "resample-tail.m4a").write_bytes(short_aac(44100, 132741, "1208"))
+
+
+def crc(data, width, polynomial):
+    value = 0
+    for byte in data:
+        value ^= byte << (width - 8)
+        for _ in range(8):
+            value = (value << 1) ^ (polynomial if value >> (width - 1) else 0)
+            value &= (1 << width) - 1
+    return value
+
+
+def long_flac():
+    # Synthetic 44.1 kHz stereo; constant subframes, no external encoder.
+    blocks, tail = 2391, 2090
+    count = blocks * 4096 + tail
+    info = struct.pack(">HH6xQ16x", 4096, 4096, (44100 << 44) | (1 << 41) | (15 << 36) | count)
+    data = bytearray(b"fLaC\x80\x00\x00\x22" + info)
+    for index in range(blocks + 1):
+        last = index == blocks
+        header = bytes([0xff, 0xf8, 0x79 if last else 0xc9, 0x18]) + chr(index).encode("utf-8")
+        if last:
+            header += struct.pack(">H", tail - 1)
+        frame = header + bytes([crc(header, 8, 0x07)])
+        frame += struct.pack(">BhBh", 0, 8192, 0, 8192)
+        data += frame + struct.pack(">H", crc(frame, 16, 0x8005))
+    return data
+
+
+clean = long_flac()
+(root / "clean.flac").write_bytes(clean)
+(root / "suffix.flac").write_bytes(clean + b"not another audio frame" * 3)
+(root / "bad-crc.flac").write_bytes(clean[:-1] + bytes([clean[-1] ^ 1]))
+(root / "missing-frame.flac").write_bytes(clean[:-18])

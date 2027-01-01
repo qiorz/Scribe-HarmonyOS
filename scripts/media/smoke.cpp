@@ -81,8 +81,44 @@ static void verifyAacTail(const char* path, int duration) {
     std::puts("PASS AAC final partial frame, seek and EOF");
 }
 
+static void verifyFlacTail() {
+    for (int from : {0, 203136, 219000, 222122, 222124}) {
+        std::vector<float> expected;
+        for (const char* name : {"clean.flac", "suffix.flac"}) {
+            int fd = openMedia(name);
+            std::vector<float> pcm;
+            scribe::detail::decodeSamples(fd, 0, from, [&](const float* src, int n, int64_t sample) {
+                assert(sample == from * 16 + int64_t(pcm.size()));
+                pcm.insert(pcm.end(), src, src + n);
+                return true;
+            });
+            assert(lseek(fd, 0, SEEK_CUR) == 7);
+            close(fd);
+            // Resampling phase after a seek may change the rounded end by one sample.
+            if (!from) assert(pcm.size() == 3553969);
+            else if (from >= 222124) assert(pcm.empty());
+            else assert(std::abs(int64_t(pcm.size()) + from * 16 - 3553969) <= 1);
+            if (!pcm.empty()) assert(std::abs(pcm.back() - .25f) < .001f);
+            if (std::string(name) == "clean.flac") expected.swap(pcm);
+            else assert(pcm == expected);
+        }
+    }
+    for (const char* name : {"bad-crc.flac", "missing-frame.flac"}) {
+        int fd = openMedia(name);
+        for (int from : {0, 203136}) {
+            try {
+                scribe::decodeAudio(fd, 0, from, [](const float*, int, int64_t) { return true; });
+                assert(false);
+            } catch (const std::runtime_error&) {}
+        }
+        close(fd);
+    }
+    std::puts("PASS long FLAC, exact PCM with suffix, resume, EOF, CRC and missing frame");
+}
+
 int main() {
     std::setbuf(stdout, nullptr);
+    verifyFlacTail();
     verifyAacTail("short-tail.m4a", 3009);
     verifyAacTail("resample-tail.m4a", 3010);
     if (access("../../fixtures/dual.mp4", R_OK) == 0) publicFixtures();

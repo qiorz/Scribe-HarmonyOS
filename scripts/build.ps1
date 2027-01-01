@@ -5,6 +5,9 @@ $env:DEVECO_SDK_HOME="$ide\sdk"
 $env:JAVA_HOME="$ide\jbr"
 $env:Path="$ide\tools\node;$ide\tools\ohpm\bin;$env:JAVA_HOME\bin;"+$env:Path
 $root=(Resolve-Path "$PSScriptRoot\..").Path
+if ((Get-FileHash -LiteralPath "$root\entry\src\main\resources\rawfile\vad.sjmodel" -Algorithm SHA256).Hash -ne '9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6') {
+    throw 'Missing or invalid built-in Silero VAD'
+}
 $marker=Join-Path $Stage '.scribe-stage'
 $hostedMarker=Join-Path $Stage '.scribe-hosted'
 if (!(Test-Path $marker)) {
@@ -25,6 +28,23 @@ foreach($dir in @("hvigor","AppScope","entry")){
 Copy-Item "$root\hvigorfile.ts","$root\oh-package.json5" $Stage
 if ($HostedPrivacy) {
     Copy-Item "$root\scripts\hosted\HostedPrivacy.ets" "$Stage\entry\src\main\ets\core\Privacy.ets" -Force
+    Copy-Item "$root\scripts\hosted\PrivacyStart.ets" "$Stage\entry\src\main\ets\pages\PrivacyStart.ets" -Force
+    $pages="entry\src\main\resources\base\profile\main_pages.json"
+    $routes=Get-Content -LiteralPath "$root\$pages" -Raw | ConvertFrom-Json
+    $routes.src=@('pages/PrivacyStart') + $routes.src
+    $routes | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath "$Stage\$pages" -Encoding utf8NoBOM
+    # Rebuild from the source manifest on every sync; never carry debug links into release.
+    $manifest="entry\src\main\module.json5"
+    Copy-Item "$root\$manifest" "$Stage\$manifest" -Force
+    if ($Mode -eq 'debug') {
+        $config=Get-Content -LiteralPath "$root\$manifest" -Raw | ConvertFrom-Json
+        $config.module | Add-Member -NotePropertyName 'metadata' -NotePropertyValue @(
+            @{name='appgallery_privacy_hosted';value='1'},
+            @{name='appgallery_privacy_link_privacy_statement';value='https://agreement-drcn.hispace.dbankcloud.cn/index.html?lang=zh&agreementId=2117484301544080768'},
+            @{name='appgallery_privacy_link_user_agreement';value='https://qiorz.github.io/Scribe-HarmonyOS/user-agreement.html'}
+        )
+        $config | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath "$Stage\$manifest" -Encoding utf8NoBOM
+    }
     foreach($asset in @('privacy.txt','agreement.txt')){
         $local=Join-Path $Stage "entry\src\main\resources\rawfile\$asset"
         if (Test-Path -LiteralPath $local) { Remove-Item -LiteralPath $local -Force }

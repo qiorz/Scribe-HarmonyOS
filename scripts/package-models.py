@@ -3,12 +3,25 @@ import argparse
 import hashlib
 import json
 import re
+import shutil
 from pathlib import Path
 from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.2.0"
+VERSION = "0.2.3"
+VOLUME = 1800 * 1024 * 1024
 MODELS = {
+    "x90-v2": {
+        "title": "Parakeet V2 · 麒麟 X90A NPU 英文实验加速包",
+        "license": "CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)",
+        "notices": ("NVIDIA Parakeet TDT 0.6B V2, trained by NVIDIA. No endorsement implied.\n"
+                    "https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2\n"
+                    "ONNX export: https://huggingface.co/onnx-community/parakeet-tdt-0.6b-v2-ONNX/"
+                    "tree/880229804d73bb700be355a7e4f7b294a4df3d2b/onnx\n"
+                    "声笺重排位置权重、拆分静态图并转换为 MindSpore Lite，另存归一化参数。"),
+        "files": ["licenses/store/CC-BY-4.0.txt"],
+        "upstream": None,
+    },
     "base": {
         "title": "Whisper Base（含 Silero VAD）",
         "license": "MIT（Whisper）/ MIT（Silero VAD）",
@@ -59,6 +72,10 @@ def parse_pins():
         kind, digest, entries = match.groups()
         sizes = re.findall(r'\{"[^"\n]+",(\d+)\}', entries)
         result[kind] = (sum(map(int, sizes)), digest)
+    x90 = (ROOT / "entry/src/main/cpp/x90/pack.inc").read_text(encoding="ascii")
+    digest = re.search(r'\{"x90-v2","([a-f0-9]{64})"', x90).group(1)
+    sizes = re.findall(r'\{"[^"]+",(\d+)\}', x90)
+    result["x90-v2"] = (sum(map(int, sizes)), digest)
     return result
 
 
@@ -69,9 +86,8 @@ def add(zf, name, data):
     zf.writestr(info, data, compress_type=ZIP_DEFLATED, compresslevel=6)
 
 
-def build(kind, pin, out):
+def build(kind, pin, out, source):
     size, digest = pin
-    source = ROOT / "dist/models" / f"{kind}.sjmodel"
     if source.stat().st_size != size:
         raise SystemExit(f"Unexpected size for {kind}")
     with source.open("rb") as f:
@@ -89,7 +105,8 @@ def build(kind, pin, out):
         "1. 先解压本 ZIP。",
         "2. 打开「模型与设备 → 模型中心 → 从本地导入离线模型包」。",
         "3. 选择 .sjmodel 文件。应用会按内置长度与 SHA-256 清单校验；不要直接选择 ZIP。",
-        "4. 导入成功后，可在「识别」里选择该模型，或按任务语言使用。",
+        ("4. 仅麒麟 X90A：启用 Parakeet V2 · X90A NPU 实验，选择英文和 Parakeet V2。无需替换内置模型。"
+         if kind == "x90-v2" else "4. 导入成功后，在任务中选择相应语言和模型。"),
         "",
         f"解包后文件: {kind}.sjmodel ({size:,} bytes)",
         f"SHA-256: {digest}",
@@ -99,38 +116,52 @@ def build(kind, pin, out):
         "",
         "本包只包含推理数据，不包含可执行代码。模型权重沿用原许可，不因声笺原创代码使用 MIT 而改变；详见随附 licenses 与 upstream 目录，以及项目根目录 NOTICE.md。",
         "",
-        "上游转换与归档：https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models",
+        "" if kind == "x90-v2" else "上游转换与归档：https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models",
         "项目主页：https://github.com/qiorz/Scribe-HarmonyOS",
         "",
     ]).encode("utf-8")
     with ZipFile(asset, "w", ZIP_DEFLATED, allowZip64=True) as zf:
         add(zf, "README.txt", readme)
-        with source.open("rb") as f:
-            data = f.read()
-        add(zf, f"{kind}.sjmodel", data)
+        info = ZipInfo(f"{kind}.sjmodel")
+        info.compress_type = ZIP_DEFLATED
+        info.file_size = size
+        with source.open("rb") as src, zf.open(info, "w") as dst:
+            shutil.copyfileobj(src, dst, 1024 * 1024)
         for rel in meta["files"]:
             add(zf, rel, (ROOT / rel).read_bytes())
         if meta["upstream"]:
             add(zf, "upstream/README.md", (ROOT / meta["upstream"]).read_bytes())
     print(f"{asset.name} {asset.stat().st_size} bytes")
-    return asset
+    if asset.stat().st_size >= 2**31:  # GitHub Releases: each asset must be < 2 GiB.
+        with asset.open("rb") as src:
+            for i in range(1, (asset.stat().st_size + VOLUME - 1) // VOLUME + 1):
+                with asset.with_suffix(f".zip.{i:03d}").open("xb") as dst:
+                    for _ in range(VOLUME // (1024 * 1024)):
+                        block = src.read(1024 * 1024)
+                        if not block:
+                            break
+                        dst.write(block)
+        if asset.resolve() != out.resolve() / f"Scribe-{VERSION}-{kind}.zip":
+            raise RuntimeError("Unexpected archive path")
+        asset.unlink()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--models", nargs="+", default=list(MODELS), choices=list(MODELS))
+    parser.add_argument("--x90", type=Path, help="Optional pinned x90-v2.sjmodel file")
+    parser.add_argument("--models", nargs="+", choices=list(MODELS))
     args = parser.parse_args()
+    models = args.models or [k for k in MODELS if k != "x90-v2" or args.x90]
     out = args.out.absolute()
     if out.exists() and any(out.iterdir()):
         raise SystemExit("Output directory must be new or empty")
     out.mkdir(parents=True, exist_ok=True)
     pins = parse_pins()
-    manifest = []
-    for kind in args.models:
-        asset = build(kind, pins[kind], out)
-        manifest.append(hashlib.sha256(asset.read_bytes()).hexdigest() + "  " + asset.name)
-    print(json.dumps({"out": str(out), "models": args.models}, ensure_ascii=False))
+    for kind in models:
+        source = args.x90 if kind == "x90-v2" and args.x90 else ROOT / "dist/models" / f"{kind}.sjmodel"
+        build(kind, pins[kind], out, source)
+    print(json.dumps({"out": str(out), "models": models}, ensure_ascii=False))
 
 
 if __name__ == "__main__":

@@ -9,7 +9,8 @@ import { Library, Playback, explain } from '../core/Library'
 import { DiskUsage, formatBytes } from '../core/Storage'
 import { balance, wrap, editRow, Subtitle } from '../core/Layout'
 import { requested, validate } from '../core/Validation'
-import { Task, kinds, modelName, langs, langNames, clock, choose, rowsFor, wordTargets } from '../core/Transcript'
+import { Task, kinds, modelName, modelOption, selectLanguage, selectModel, langs, langNames, clock, choose, rowsFor, wordTargets } from '../core/Transcript'
+import { mediaHint } from '../core/MediaFormats'
 
 const ink: string = '#17353D'
 const muted: string = '#56717A'
@@ -415,6 +416,9 @@ struct Index {
       }
       Row() {
         Text(stateLabel(t)).fontSize(12).fontColor(t.error || t.state === 'track' ? warning : green)
+        if (t.track >= 0 && t.state !== 'done') {
+          Text('  ·  ' + langNames[langs.indexOf(t.language)]).fontSize(12).fontColor(muted)
+        }
         Blank()
         Text((t.cursor && t.state !== 'done' ? clock(t.cursor) + ' / ' : '') + (t.duration ? clock(t.duration) : '—')).fontColor(muted).fontSize(12)
       }
@@ -430,6 +434,12 @@ struct Index {
       Row() {
         Text(`任务  ${this.view.jobs.length}`).fontSize(18).fontWeight(FontWeight.Bold).fontColor(ink)
         Blank()
+        Text('支持格式').focusable(true).fontSize(13).fontColor(green).padding(8)
+          .onClick(() => this.getUIContext().showAlertDialog({
+            title: '支持的音视频格式', message: mediaHint + '\n请选择含可解码音轨的文件，修改扩展名不能转换格式。',
+            confirm: { value: '知道了', action: () => {} }
+          }))
+        Blank()
         Button(this.view.working ? (this.view.paused ? '暂停中' : '暂停') : '开始队列', { type: ButtonType.Normal })
           .actionStyle(true, this.view.working ? !this.view.paused : this.view.ready && !this.view.importing && !this.testing && this.view.jobs.some((t: Task) => t.state === 'ready'))
           .onClick(() => this.startQueue())
@@ -437,7 +447,7 @@ struct Index {
       List({space: 8}) {
         ForEach(this.view.jobs, (t: Task) => {
           ListItem() { this.tile(t) }
-        }, (t: Task) => `${t.id}-${t.track}-${t.state}-${t.cursor}-${t.id === this.view.current.id}-${this.marked.includes(t.id)}`)
+        }, (t: Task) => `${t.id}-${t.track}-${t.language}-${t.state}-${t.cursor}-${t.id === this.view.current.id}-${this.marked.includes(t.id)}`)
       }.layoutWeight(1).width('100%')
       if (this.view.jobs.length > 0) {
         Row({ space: 8 }) {
@@ -455,15 +465,20 @@ struct Index {
   @Builder
   choices() {
     Row({ space: 9 }) {
-      Text('识别').fontSize(13).fontColor(muted)
-      Select((['auto'].concat(this.view.available)).map((k: string): SelectOption => { const o: SelectOption = { value: modelName(k) }; return o }))
-        .value(modelName(this.view.current.model)).font({ size: 14 }).layoutWeight(1).onSelect((i: number) => {
-          this.view.current.model = ['auto'].concat(this.view.available)[i]; this.view.current.actual = ''; this.persist(this.view.current)
+      Text('模型').fontSize(13).fontColor(muted)
+      Select((['auto'].concat(this.view.available)).map((k: string): SelectOption => { const o: SelectOption = { value: modelOption(k) }; return o }))
+        .id('recognition-model').selected(['auto'].concat(this.view.available).indexOf(this.view.current.model))
+        .value(modelOption(this.view.current.model)).font({ size: 14 }).layoutWeight(1).onSelect((i: number) => {
+          selectModel(this.view.current, ['auto'].concat(this.view.available)[i])
+          this.persist(this.view.current)
         })
-      if (this.view.current.model === 'auto' || this.view.current.model === 'base' || this.view.current.model === 'small' || this.view.current.model === 'qwen3-06' || this.view.current.model === 'sensevoice') {
-        Select(langNames.map((s: string): SelectOption => { const o: SelectOption = { value: s }; return o }))
-          .value(langNames[langs.indexOf(this.view.current.language)]).font({ size: 14 }).onSelect((i: number) => { this.view.current.language = langs[i]; this.view.current.actual = ''; this.persist(this.view.current) })
-      }
+      if (this.viewport >= 540) { Text('语言').fontSize(13).fontColor(muted) }
+      Select(langNames.map((s: string): SelectOption => { const o: SelectOption = { value: s }; return o }))
+        .id('recognition-language').selected(langs.indexOf(this.view.current.language))
+        .value(langNames[langs.indexOf(this.view.current.language)]).font({ size: 14 }).onSelect((i: number) => {
+          selectLanguage(this.view.current, langs[i])
+          this.persist(this.view.current)
+        })
     }.width('100%')
   }
   private backend(t: Task): string {
@@ -491,7 +506,7 @@ struct Index {
       if (this.view.current.state !== 'running' && this.view.current.state !== 'done' && !this.view.current.cursor) {
         this.choices()
         if (this.view.current.model === 'auto') {
-          Text('如果确定整段录音都是中文或英文，可以直接指定对应语言，减少额外识别耗时并提高精度。')
+          Text('请核对录音语言。没有语言标记时默认中文，英文录音请选英文。')
             .fontSize(13).fontColor(muted).width('100%')
         }
         if (this.view.current.tracks.length > 1) {
@@ -806,7 +821,7 @@ struct Index {
       Column({space: this.windowHeight < 650 ? 12 : 18}) {
         Image($r('app.media.icon')).width(86).height(86)
         Text('把录音变成可校对的字幕').fontSize(27).fontColor(ink).fontWeight(FontWeight.Bold)
-        Text('支持 MP3、WAV、M4A、MP4、MKV、WebM 和 Opus 等格式').fontSize(15).fontColor(muted)
+        Text(mediaHint).fontSize(15).lineHeight(23).textAlign(TextAlign.Center).fontColor(muted)
         Button('选择音频或视频', { type: ButtonType.Normal }).actionStyle(true, this.canUseFiles())
           .onClick(() => this.pick())
         Text(this.view.ready && !this.view.importing ? '可多选 · 逐个转写 · 导出 SRT 和 TXT' : this.view.info).fontSize(13).fontColor(muted)

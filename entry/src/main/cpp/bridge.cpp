@@ -37,12 +37,13 @@ struct Args {
 enum class Op { Track, Install, Block, Listen, Cache, Release, Accel };
 struct Job {
     napi_async_work work{}; napi_deferred deferred{}; Op op;
+    bool mediaError = false;
     int fd=-1,track=0,threads=4; int64_t pos=0,length=0;
-    std::string root,kind,lang,message,error; std::vector<Track> info; Chunk block{}; std::vector<int16_t> pcm;
+    std::string root,kind,lang,message,error,container; std::vector<Track> info; Chunk block{}; std::vector<int16_t> pcm;
     ~Job(){ if(fd>=0) close(fd); }
     void run() {
         switch(op) {
-            case Op::Track: info=tracks(fd); message=fingerprint(fd); break;
+            case Op::Track: info=tracks(fd,&container); message=fingerprint(fd); break;
             case Op::Install: message=install(root,fd,pos,length);break;
             case Op::Block: block=recognize(fd,track,pos,root,kind,lang,threads);break;
             case Op::Listen: pcm=preview(fd,track,pos,length);break;
@@ -73,6 +74,7 @@ struct Job {
                 napi_set_element(e,list,i++,row);
             }
             put(e,v,"tracks",list); put(e,v,"fingerprint",text(e,message));
+            put(e,v,"container",text(e,container));
         } else {
             for(auto &c:block.cues){
                 auto row=object(e); number(e,row,"startMs",c.startMs); number(e,row,"endMs",c.endMs);
@@ -89,14 +91,16 @@ struct Job {
                 napi_set_element(e,list,i++,row);
             }
             put(e,v,"cues",list);number(e,v,"nextMs",block.nextMs);boolean(e,v,"eof",block.eof);
-            if (block.englishFallback) boolean(e,v,"englishFallback",true);
         }
         return v;
     }
 };
 void execute(napi_env,void* raw) {
     auto j=static_cast<Job*>(raw);
-    try {j->run();} catch(const std::exception &ex) {j->error=ex.what();} catch(...) {j->error="推理引擎异常";}
+    try {j->run();}
+    catch(const MediaError &ex) {j->mediaError=true; j->error=ex.what();}
+    catch(const std::exception &ex) {j->error=ex.what();}
+    catch(...) {j->error="推理引擎异常";}
 }
 void complete(napi_env e,napi_status status,void* raw) {
     std::unique_ptr<Job> j(static_cast<Job*>(raw)); napi_delete_async_work(e,j->work);
@@ -105,7 +109,9 @@ void complete(napi_env e,napi_status status,void* raw) {
         if(!j->error.empty()) throw std::runtime_error(j->error);
         napi_resolve_deferred(e,j->deferred,j->result(e));
     } catch(const std::exception &ex) {
-        napi_value err; napi_create_error(e,nullptr,text(e,ex.what()),&err);napi_reject_deferred(e,j->deferred,err);
+        napi_value err;
+        napi_create_error(e,j->mediaError ? text(e,"SCRIBE_MEDIA") : nullptr,text(e,ex.what()),&err);
+        napi_reject_deferred(e,j->deferred,err);
     }
 }
 template<Op op> napi_value start(napi_env env,napi_callback_info info) {

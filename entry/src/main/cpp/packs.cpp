@@ -18,6 +18,9 @@ namespace fs = std::filesystem;
 namespace {
 struct Part { const char* name; int64_t size; };
 struct Pack { const char* kind; const char* checksum; std::vector<Part> parts; };
+// A shared runtime component, not an importable or removable ASR model.
+const Pack vadPack{"vad",
+    "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6", {{"silero_vad.onnx",643854}}};
 const Pack catalog[] = {
 #include "packs.inc"
 #ifdef SCRIBE_X90
@@ -157,8 +160,9 @@ std::string fingerprint(int fd) {
 std::string install(const std::string &root, int fd, int64_t offset, int64_t length) {
     std::lock_guard<std::mutex> lock(installLock);
     struct stat st{}; if (fstat(fd,&st) || offset<0 || offset>st.st_size) throw std::runtime_error("模型不可读");
+    // Only bundled resources supply an explicit length. Picker imports pass zero.
+    const Pack *found=length==vadPack.parts.front().size ? &vadPack : nullptr;
     if(length==0) length=st.st_size-offset;
-    const Pack *found=nullptr;
     for (auto &p:catalog) {
         int64_t sum=0; for(auto &part:p.parts) sum+=part.size;
         if(sum==length) { found=&p; break; }
@@ -170,6 +174,10 @@ std::string install(const std::string &root, int fd, int64_t offset, int64_t len
     if(fs::symlink_status(root).type()==fs::file_type::not_found) fs::create_directories(root);
     if(!directory(root)) throw std::runtime_error("模型根目录异常");
     discardStage(tmp,pack);
+    if(found==&vadPack && installed(root,pack)) {
+        std::vector<uint8_t> buffer(65536);
+        if(matchesContent(dir,pack,buffer)) return pack.kind;
+    }
     if(!fs::create_directory(tmp)) throw std::runtime_error("无法创建模型暂存目录");
     try {
         fs::create_directory(tmp/"tokenizer");

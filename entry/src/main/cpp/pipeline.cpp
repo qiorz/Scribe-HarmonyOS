@@ -19,7 +19,7 @@ struct Audio {
     bool eof = true;
 };
 // Bounded memory, including with sparse/discontinuous video timestamps.
-Audio readWindow(int fd, int track, int64_t start, int limitMs) {
+Audio readWindow(int fd, int track, int64_t start, int limitMs) try {
     Audio result{{}, start};
     auto &v=result.samples; const int limit=16*limitMs; v.reserve(limit);
     decodeAudio(fd,track,start,[&](const float *src,int n,int64_t ms){
@@ -32,6 +32,8 @@ Audio readWindow(int fd, int track, int64_t start, int limitMs) {
         return true;
     });
     return result;
+} catch (const std::runtime_error& e) {
+    throw MediaError(e.what());
 }
 
 using Vad=std::unique_ptr<const SherpaOnnxVoiceActivityDetector, decltype(&SherpaOnnxDestroyVoiceActivityDetector)>;
@@ -50,12 +52,12 @@ Session& session(const std::string &root,const std::string &kind,const std::stri
     if(active && active->key==key) return *active;
     active.reset();
     auto s=std::make_unique<Session>();
-    auto file=root+"/base/silero_vad.onnx";
+    auto file=root+"/vad/silero_vad.onnx";
     SherpaOnnxVadModelConfig cfg{};
     cfg.sample_rate=rate; cfg.num_threads=1; cfg.provider="cpu";
     cfg.silero_vad={file.c_str(),0.44f,0.42f,0.14f,512,26.0f};
     s->vad.reset(SherpaOnnxCreateVoiceActivityDetector(&cfg,40.0f));
-    if(!s->vad) throw std::runtime_error("Silero VAD 初始化失败");
+    if(!s->vad) throw std::runtime_error("内置语音检测组件初始化失败，请重启应用以重新校验组件");
 #ifdef SCRIBE_X90
     if(kind=="x90-v2") s->hybrid=std::make_unique<x90::Hybrid>(root);
     else
@@ -104,49 +106,6 @@ int split(const Audio& audio, const std::vector<Span>& spans) {
     return cut;
 }
 
-// The WSYue model may emit <|yue|> even for English. Only retry a whole
-// speech region with unambiguous Latin output; never drop the Chinese half
-// of a mixed utterance by passing it through an English-only recognizer.
-bool englishCandidate(const std::vector<Cue>& cues) {
-    int letters=0;
-    for (const auto &cue:cues) {
-        for (unsigned char c:cue.text) {
-            if (c>=128) return false;
-            if ((c>='A' && c<='Z') || (c>='a' && c<='z')) ++letters;
-        }
-    }
-    return letters>=2;
-}
-
-// Finish the first pass before switching models: only one recognizer is
-// resident, and all retries share the same PCM and original VAD boundaries.
-bool refineEnglish(const Audio& audio, const std::vector<Span>& spans,
-                   std::vector<std::vector<Cue>>& results, const std::string& root,
-                   const std::string& model, int threads) {
-    bool failed=false;
-    for (size_t i=0;i<results.size();++i) {
-        if (!englishCandidate(results[i])) continue;
-        const Span part=spans[i];
-        try {
-            auto &english=session(root,model,"en",threads).engine;
-            auto replacement=english.decode(audio.samples.data()+part.first,part.last-part.first);
-            int64_t end=0;
-            const auto duration=(part.last-part.first+15)/16;
-            bool valid=englishCandidate(replacement);
-            for (const auto &c:replacement) {
-                if (c.startMs<end || c.endMs<=c.startMs || c.endMs>duration) valid=false;
-                end=c.endMs;
-            }
-            if (valid) results[i]=std::move(replacement);
-            else failed=true;
-        } catch (const std::exception&) {
-            // Preserve first-pass text, including all still pending regions.
-            active.reset();
-            return true;
-        }
-    }
-    return failed;
-}
 } // namespace
 
 void releaseEngine() { std::lock_guard<std::mutex> lock(mutex); active.reset(); }
@@ -155,12 +114,11 @@ Chunk recognize(int fd,int track,int64_t fromMs,const std::string &root,const st
     std::lock_guard<std::mutex> lock(mutex);
     auto audio=readWindow(fd,track,fromMs,kind=="qwen3-06"?12000:23500);
     if(audio.samples.empty()) return {fromMs,true,{}};
-    const bool bilingual=kind=="bilingual-base" || kind=="bilingual-v2";
     std::vector<Span> spans;
     std::vector<std::vector<Cue>> decoded;
     int stop;
     {
-        auto &s=bilingual ? session(root,"sensevoice","auto",threads) : session(root,kind,lang,threads);
+        auto &s=session(root,kind,lang,threads);
         spans=speech(audio.samples,s.vad);
         stop=split(audio,spans);
         while (!spans.empty() && spans.back().first>=stop) spans.pop_back();
@@ -181,10 +139,6 @@ Chunk recognize(int fd,int track,int64_t fromMs,const std::string &root,const st
         }
     }
     Chunk block{audio.start+(stop+15)/16, audio.eof,{}};
-    if (bilingual) {
-        block.englishFallback=refineEnglish(audio,spans,decoded,root,
-            kind=="bilingual-v2" ? "parakeet-v2" : "base",threads);
-    }
     for (size_t i=0;i<spans.size();++i) {
         const auto region=spans[i];
         for(auto &cue:decoded.at(i)) {

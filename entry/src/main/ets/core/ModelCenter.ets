@@ -1,23 +1,22 @@
 import { fileIo as fs } from '@kit.CoreFileKit'
 import native from 'libscribe.so'
 import { Library } from './Library'
-import { modelName, Task } from './Transcript'
+import { modelOption, Task } from './Transcript'
 import { formatBytes } from './Storage'
 
 // Built-ins first; optional models are downloaded by the user from GitHub Releases and imported locally.
 export const modelOrder: string[] = ['sensevoice', 'parakeet-v2', 'base', 'small', 'parakeet-ultra', 'firered-ctc', 'qwen3-06', 'x90-v2']
 const sizes: number[] = [237431441, 661329245, 161253144, 375485327, 671648194, 775940592, 987015347, 2450424392]
-const features: string[] = ['内置 · 中文优先', '内置 · 纯英语', '可选 · 多语言', '可选 · 多语言',
-  '可选 · 英语另一版本', '可选 · 中文增强', '可选 · 中英混合', '仅 X90A · 另需加速包']
 
-export function titleOf(kind: string): string { return kind === 'x90-v2' ? 'V2 · NPU 加速包' : modelName(kind) }
+export function titleOf(kind: string): string { return kind === 'x90-v2' ? 'V2 · NPU 加速包（英文）' : modelOption(kind) }
 export function sizeOf(kind: string): number {
   const i = modelOrder.indexOf(kind)
   if (i < 0) throw new Error('未知模型')
   return sizes[i]
 }
 export function modelHint(kind: string): string {
-  return features[modelOrder.indexOf(kind)] + '  ·  ' + formatBytes(sizeOf(kind))
+  const source = kind === 'x90-v2' ? '仅 X90A' : (builtIn(kind) ? '内置' : '可选')
+  return source + '  ·  ' + formatBytes(sizeOf(kind))
 }
 export function builtIn(kind: string): boolean {
   return kind === 'sensevoice' || kind === 'parakeet-v2'
@@ -28,8 +27,7 @@ export function modelSourceHint(): string {
 export function deletionBlock(lib: Library, kind: string): string {
   if (!modelOrder.includes(kind) || builtIn(kind) || !lib.installed.includes(kind)) return '不可删除该模型'
   if (kind === 'parakeet-v2' && lib.installed.includes('x90-v2')) return '请先移除 V2 加速包'
-  if (lib.items.some((t: Task) => t.state !== 'done' && (t.actual === kind || t.model === kind ||
-    (kind === 'parakeet-v2' && t.actual === 'bilingual-v2')))) {
+  if (lib.items.some((t: Task) => t.state !== 'done' && (t.actual === kind || t.model === kind))) {
     return '仍有未完成的任务指定该模型，请先完成或更换模型'
   }
   return ''
@@ -39,6 +37,7 @@ export function deletionBlock(lib: Library, kind: string): string {
 function modelFile(kind: string, name: string, nested: boolean): boolean {
   if (nested) return kind === 'qwen3-06' && ['vocab.json', 'tokenizer_config.json', 'merges.txt'].includes(name)
   if (name === 'ready') return true
+  if (name === 'silero_vad.onnx') return kind === 'base' // Legacy Base packs bundled their own copy.
   if (kind === 'x90-v2') return name === 'pre.ms' || name === 'norms.bin' || /^(attn|conv|ffn1|ffn2)_(0[0-9]|1[0-9]|2[0-3])[.]ms$/.test(name)
   return ['decoder.int8.onnx', 'encoder.int8.onnx', 'model.int8.onnx', 'tokens.txt', 'joiner.int8.onnx',
     'encoder.int8.weights', 'ort.config', 'conv_frontend.onnx'].includes(name)

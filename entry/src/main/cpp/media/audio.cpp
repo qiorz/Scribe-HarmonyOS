@@ -12,6 +12,7 @@ extern "C" {
 #include <libavformat/avformat.h>
 #include <libavutil/avstring.h>
 #include <libavutil/common.h>
+#include <libavutil/intreadwrite.h>
 #include <libavutil/opt.h>
 #include <libswresample/swresample.h>
 }
@@ -26,6 +27,9 @@ using Emit = std::function<bool(const float*, int, int64_t)>;
 
 int check(int result, const char* operation) {
     if (result < 0) {
+        if (result == AVERROR_INVALIDDATA) {
+            throw std::runtime_error(std::string(operation) + "：数据无效，请检查文件是否完整");
+        }
         char message[AV_ERROR_MAX_STRING_SIZE]{};
         av_strerror(result, message, sizeof(message));
         throw std::runtime_error(std::string(operation) + ": " + message);
@@ -96,8 +100,8 @@ struct Input {
         fmt->io_open = [](AVFormatContext*, AVIOContext**, const char*, int, AVDictionary**) {
             return AVERROR(EACCES); // Never follow embedded file or playlist references.
         };
-        check(avformat_open_input(&fmt, nullptr, nullptr, nullptr), "Open media");
-        check(avformat_find_stream_info(fmt, nullptr), "Probe streams");
+        check(avformat_open_input(&fmt, nullptr, nullptr, nullptr), "无法打开音视频，请检查格式或文件是否完整");
+        check(avformat_find_stream_info(fmt, nullptr), "无法解析音轨");
     }
 
     AVStream* audio(int index) const {
@@ -201,13 +205,18 @@ public:
 };
 } // namespace
 
-std::vector<Track> tracks(int fd) {
+std::vector<Track> tracks(int fd, std::string* container) {
     Input input;
     input.open(fd);
+    if (container) {
+        const std::string names = input.fmt->iformat->name;
+        *container = names.substr(0, names.find(','));
+    }
     std::vector<Track> result;
     for (unsigned i = 0; i < input.fmt->nb_streams; ++i) {
         const AVStream* s = input.fmt->streams[i];
         if (s->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) continue;
+        if (!avcodec_find_decoder(s->codecpar->codec_id)) continue;
         int64_t duration = s->duration > 0 ? av_rescale_q(s->duration, s->time_base, msTime)
                            : input.fmt->duration > 0 ? av_rescale_q(input.fmt->duration, usTime, msTime)
                            : 0;
@@ -250,16 +259,32 @@ void detail::decodeSamples(int fd, int trackIndex, int64_t fromMs, const Emit& e
     if (!ctx || !packet || !frame) throw std::runtime_error("Cannot allocate decoder");
     check(avcodec_parameters_to_context(ctx.get(), stream->codecpar), "Read audio parameters");
     ctx->pkt_timebase = stream->time_base;
+    // Only native FLAC has a STREAMINFO sample count in this exact time base.
+    // Never use an estimated duration, or the duration of an enclosing video.
+    int64_t flacSamples = 0;
+    if (codec->id == AV_CODEC_ID_FLAC && av_match_name("flac", input->fmt->iformat->name) &&
+        ctx->extradata_size == 34 && stream->time_base.num == 1 && stream->time_base.den == ctx->sample_rate) {
+        flacSamples = AV_RB64(ctx->extradata + 10) & ((1LL << 36) - 1);
+        ctx->err_recognition |= AV_EF_CRCCHECK | AV_EF_EXPLODE;
+        // Keep each output frame paired with its physical packet, including at EOF.
+        if (flacSamples) ctx->thread_count = 1;
+    }
     check(avcodec_open2(ctx.get(), codec, nullptr), "Open audio codec");
     const bool movAac = stream->codecpar->codec_id == AV_CODEC_ID_AAC &&
                         av_match_name("mov", input->fmt->iformat->name);
     Output output(emit, fromMs, input->originUs(), stream->time_base);
+    // Count samples, starting at the first decoded timestamp after a seek.
+    int64_t decodedEnd = fromMs > 1000 ? AV_NOPTS_VALUE : 0;
     auto decode = [&](const AVPacket* pkt) {
-        check(avcodec_send_packet(ctx.get(), pkt), "Send audio packet");
+        check(avcodec_send_packet(ctx.get(), pkt), "音频解码失败");
         for (;;) {
             int ret = avcodec_receive_frame(ctx.get(), frame.get());
             if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) return true;
-            check(ret, "Decode audio");
+            check(ret, "音频解码失败");
+            if (flacSamples) {
+                if (decodedEnd == AV_NOPTS_VALUE) decodedEnd = frame->pts;
+                if (decodedEnd >= 0) decodedEnd = av_sat_add64(decodedEnd, frame->nb_samples);
+            }
             // MOV may present only part of the final AAC frame. Trim before resampling
             // only when the sample clock, frame duration and track end agree exactly.
             // Track duration alone can be estimated and does not include a delayed start.
@@ -270,19 +295,33 @@ void detail::decodeSamples(int fd, int trackIndex, int64_t fromMs, const Emit& e
                 frame->duration < frame->nb_samples && frame->duration <= stream->duration &&
                 av_sat_sub64(frame->pts, stream->start_time) == stream->duration - frame->duration;
             if (!output.push(frame.get(), partialTail)) return false;
+            // The FLAC parser may append non-audio trailing bytes to the last packet.
+            // After the CRC-checked final frame, drain the resampler instead of asking
+            // the decoder to interpret that suffix as another frame.
+            if (flacSamples && pkt && pkt->pos >= 0 && pkt->pos == input->size - pkt->size &&
+                frame->pts >= 0 && frame->pts == flacSamples - frame->nb_samples &&
+                frame->sample_rate == stream->time_base.den && decodedEnd == flacSamples) {
+                output.finish();
+                return false;
+            }
             av_frame_unref(frame.get());
         }
     };
     for (;;) {
         int ret = av_read_frame(input->fmt, packet.get());
         if (ret == AVERROR_EOF) {
-            if (input->io->error != AVERROR_EOF) check(input->io->error, "Read media input");
+            if (input->io->error != AVERROR_EOF) check(input->io->error, "读取媒体文件失败");
             break;
         }
-        check(ret, "Read media packet");
+        check(ret, "读取音频数据失败");
         if (packet->stream_index == stream->index && !decode(packet.get())) return;
         av_packet_unref(packet.get());
     }
-    if (decode(nullptr)) output.finish();
+    if (decode(nullptr)) {
+        if (flacSamples && decodedEnd >= 0 && decodedEnd < flacSamples) {
+            throw std::runtime_error("FLAC 音频不完整，请检查原文件");
+        }
+        output.finish();
+    }
 }
 } // namespace scribe

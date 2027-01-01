@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "io.github.qiorz.scribe",
     "vendor": "qiorz",
-    "versionCode": 100011,
-    "versionName": "0.2.0",
+    "versionCode": 100014,
+    "versionName": "0.2.3",
     "icon": "$media:scribe_launcher",
     "label": "$string:app_name"
   }

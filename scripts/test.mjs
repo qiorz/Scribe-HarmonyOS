@@ -1,10 +1,12 @@
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
+import { createHash } from 'node:crypto'
 import { strict as assert } from 'node:assert'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-import { balance, wrap, columns, rowsFor, wordCount, editRow, Task, clock, choose, commit, preferredTrack, selectTrack, documents } from './logic.mjs'
+import { transcript, balance, wrap, columns, rowsFor, wordCount, editRow, Task, clock, choose, commit, preferredTrack, selectTrack, documents } from './logic.mjs'
+const { normalizeTaskLanguage, selectLanguage, selectModel, modelOption, langs, langNames } = transcript
 const tracks = [{index:1, language:"zho",durationMs:1000},{index:4,language:"eng",durationMs:2000}]
 assert.equal(preferredTrack(tracks),4)
 assert.equal(preferredTrack([...tracks, {index:5,language:"en-US"}]),-1)
@@ -14,18 +16,45 @@ assert.equal(choose("zh",["base","parakeet-v2"]),"base")
 assert.equal(choose("zh",["sensevoice","parakeet-v2"]),"sensevoice")
 assert.equal(choose("auto",["parakeet-ultra","sensevoice"]),"sensevoice")
 const firstInstall = ["sensevoice","parakeet-v2"]
-assert.equal(choose("auto",firstInstall),"bilingual-v2")
+assert.equal(choose("auto",firstInstall),"sensevoice")
 assert.equal(choose("zh",firstInstall),"sensevoice")
 assert.equal(choose("en",firstInstall),"parakeet-v2")
-assert.equal(choose("auto",["base","sensevoice"]),"bilingual-base")
-assert.equal(choose("auto",["base","sensevoice","parakeet-v2"]),"bilingual-v2")
+assert.equal(choose("auto",["base","sensevoice"]),"sensevoice")
+assert.equal(choose("en",["qwen3-06","sensevoice"]),"qwen3-06")
 assert.equal(choose("auto",["sensevoice"]),"sensevoice")
 assert.equal(choose("auto",["base"]),"base")
 assert.equal(choose("auto",["base","parakeet-v2"]),"base")
 assert.equal(choose("en",[...firstInstall,"small"]),"parakeet-v2")
-const retrack = Object.assign(new Task(), { tracks:[{index:1,language:"eng"},{index:2,language:"zho"}],actual:"parakeet-v2",fallback:"stale",v2Retry:true })
+assert.deepEqual(langs,["zh","en"])
+assert.deepEqual(langNames,["中文","英文"])
+const choices = new Task()
+assert.equal(choices.language,"zh")
+for (const language of ["", "und", "fr", "zh-Hant", "en-US", "ENG", "english"]) {
+  choices.tracks=[{index:1,language}]
+  selectTrack(choices,1)
+  assert.equal(choices.language, language.startsWith("en") || language === "ENG" ? "en" : "zh")
+}
+for (const kind of transcript.kinds) {
+  const fixed = kind.startsWith("parakeet-") ? "en" : ["sensevoice","firered-ctc"].includes(kind) ? "zh" : ""
+  const hint = fixed ? langNames[langs.indexOf(fixed)] : "中文、英文"
+  assert.equal(modelOption(kind),transcript.modelName(kind)+`（${hint}）`)
+  selectLanguage(choices,fixed === "en" ? "zh" : "en")
+  choices.actual="base";choices.v2Retry=true;choices.fallback="stale"
+  selectModel(choices,kind)
+  assert.equal(choices.language,fixed || "en");assert.equal(choices.model,kind)
+  assert.ok(!choices.actual && !choices.v2Retry && !choices.fallback)
+  selectLanguage(choices,choices.language === "en" ? "zh" : "en")
+  assert.equal(choices.model,fixed ? "auto" : kind)
+}
+const complete = Object.assign(new Task(),{state:"done",actual:"bilingual-base",language:"auto",cursor:500,cues:[{text:"早"}]})
+const beforeMigration = JSON.stringify(complete)
+normalizeTaskLanguage(complete)
+assert.equal(JSON.stringify(complete),beforeMigration)
+console.log("PASS explicit Chinese/English, track defaults, model language hints, selection sync and completed history")
+const retrack = Object.assign(new Task(), { tracks:[{index:1,language:"eng"},{index:2,language:"zho"}],model:"parakeet-v2",actual:"parakeet-v2",fallback:"stale",v2Retry:true })
 selectTrack(retrack,2)
 assert.equal(retrack.language,"zh"); assert.equal(retrack.actual,"");assert(!retrack.v2Retry && !retrack.fallback)
+assert.equal(retrack.model,"auto")
 assert.equal(clock(3600000+59783,true),"01:00:59,783")
 const t = Object.assign(new Task(), {name:'Course.1.mp4', tracks})
 selectTrack(t,4)
@@ -152,11 +181,14 @@ console.log("PASS track routing, languages, timestamps, resume, no-progress guar
 // Run the production preview controller with deterministic audio and timers.
 const source = readFileSync(resolve(root, "entry/src/main/ets/core/Library.ets"), "utf8")
 const moduleBody = source.replace(/^import .*$/gm, "").replace(/^export /gm, "")
+const formats = readFileSync(resolve(root, "entry/src/main/ets/core/MediaFormats.ets"), "utf8")
 const factory = stripTypeScriptTypes([
-  "export function makeLibrary(audio, native, fs, setInterval, clearInterval, Task, selectTrack, preferredTrack, kinds, choose, commit, statfs, canIUse = () => true, picker, fileUri) {",
+  formats,
+  "export function makeLibrary(normalizeTaskLanguage, audio, native, fs, setInterval, clearInterval, Task, selectTrack, preferredTrack, kinds, choose, commit, statfs, canIUse = () => true, picker, fileUri) {",
   moduleBody, "return new Library()", "}"
 ].join("\n"))
-const { makeLibrary } = await import("data:text/javascript;base64," + Buffer.from(factory).toString("base64"))
+const { makeLibrary: createLibrary, mediaFilter, mediaHint, expectedContainer } = await import("data:text/javascript;base64," + Buffer.from(factory).toString("base64"))
+const makeLibrary = createLibrary.bind(null, normalizeTaskLanguage)
 let frames = 0, tick, releases = 0, closes = 0, state, write
 const audio = {
   AudioSamplingRate:{}, AudioChannel:{}, AudioSampleFormat:{}, AudioEncodingType:{}, StreamUsage:{},
@@ -218,8 +250,29 @@ frames = 32000 * 16; tick(); assert.equal(state.elapsed,32000)
 frames = 45000 * 16; tick(); assert.equal(state.taskId, "")
 console.log("PASS long-row playback beyond thirty seconds")
 
+// Every visible extension must map to its expected demuxer. Never offer an all-files fallback.
+{
+  const formats = {wav:"wav",mp3:"mp3",flac:"flac",m4a:"mov",aac:"aac",ogg:"ogg",opus:"ogg",mka:"matroska",
+    mp4:"mov",mov:"mov",m4v:"mov",mkv:"matroska",webm:"matroska",ts:"mpegts"}
+  const suffixes = Object.keys(formats)
+  assert.deepEqual(mediaFilter.split("|")[1].split(",").sort(),suffixes.map(s=>"."+s).sort())
+  assert.equal(mediaHint.split("\n").length,2)
+  for (const [suffix,container] of Object.entries(formats)) {
+    assert.equal(expectedContainer("music.live."+suffix.toUpperCase()),container)
+    assert.ok(mediaHint.includes(suffix.toUpperCase()))
+  }
+  for (const name of [".wav","audio","a.wav.exe","bad.mp4 ","bad.mov."]) assert.throws(()=>expectedContainer(name),/不支持/)
+  const limits=[]
+  const picker={ DocumentSelectOptions:class {}, DocumentViewPicker:class {
+    async select(o){assert.deepEqual(o.fileSuffixFilters,[mediaFilter]);limits.push(o.maxSelectNumber);return []}
+  }}
+  const q = makeLibrary({}, {}, {}, null,null,Task,selectTrack,preferredTrack,[],choose,commit,{},undefined,picker)
+  q.ctx={}; await q.pick(); await q.pick(new Task())
+  assert.deepEqual(limits,[100,1])
+  console.log("PASS media filter, extension/container mapping, uppercase names and relink picker")
+}
 // Exercise the production import and relink paths without touching a real file.
-const imports = makeLibrary({}, { async inspectFile() { return {tracks,fingerprint:"sample"} } },
+const imports = makeLibrary({}, { async inspectFile() { return {tracks,container:"wav",fingerprint:"sample"} } },
   { OpenMode:{READ_ONLY:0}, async open() { return {fd:9} }, closeSync() {} },
   undefined, undefined, Task, selectTrack, preferredTrack)
 let stored
@@ -294,18 +347,24 @@ assert.equal(formatBytes(0),"0 B"); assert.equal(formatBytes(1024**3),"1.00 GiB"
 assert.ok((await DiskUsage.scan({...ctx,filesDir:"/missing"})).incomplete)
 console.log("PASS sandbox storage, unchanged snapshots, linked paths, partial failures, models and history protection")
 
-// First install needs both assets; upgrading must reuse a verified local copy.
+// VAD is validated independently and never offered as a selectable recognizer.
 {
   const installed=[], opened=[], closed=[]
   let free=2**30,kind=""
-  const api={models:()=>installed.slice(),async install(){installed.push(kind);return kind}}
+  const api={models:()=>installed.slice(),async install(){if(kind!=="vad")installed.push(kind);return kind}}
   const ctx={filesDir:"/module/files",resourceManager:{
     async getRawFd(name){ opened.push(name);kind=name.split(".")[0];return {fd:3,offset:100,length:237431441} },
     async closeRawFd(name){closed.push(name)}
   }}
   const lib=makeLibrary({},api,{},null,null,Task,selectTrack,preferredTrack,[],choose,commit,{getFreeSize:async()=>free})
-  for(const k of ["sensevoice","parakeet-v2","sensevoice","parakeet-v2"])await lib.ensureBuiltin(ctx,k)
-  assert.deepEqual(opened,["sensevoice.sjmodel","parakeet-v2.sjmodel"]);assert.deepEqual(closed,opened)
+  const vad = readFileSync(resolve(root,"entry/src/main/resources/rawfile/vad.sjmodel"))
+  assert.equal(vad.length,643854)
+  assert.equal(createHash("sha256").update(vad).digest("hex"),"9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6")
+  await lib.prepareModels(ctx,"/module/files/models")
+  assert.deepEqual(opened,["vad.sjmodel","sensevoice.sjmodel","parakeet-v2.sjmodel"]);assert.deepEqual(closed,opened)
+  assert.deepEqual(lib.installed,firstInstall)
+  free=1024;await lib.prepareModels(ctx,"/module/files/models")
+  assert.deepEqual(opened.slice(3),["vad.sjmodel"]);assert.deepEqual(closed,opened)
   installed.pop();lib.installed=installed.slice();free=1024
   await assert.rejects(lib.ensureBuiltin(ctx,"parakeet-v2"),/空间不足/);assert.deepEqual(opened,closed)
   assert.deepEqual(installed,["sensevoice"])
@@ -320,9 +379,11 @@ console.log("PASS sandbox storage, unchanged snapshots, linked paths, partial fa
     const calls = [], saved = []
     const mock = {
       async inspectFile() { return {fingerprint:"demo"} },
-      async recognize(fd, track, cursor, root, route) {
+      async recognize(fd, track, cursor, root, route, language) {
+        assert.ok(langs.includes(language));assert.equal(language,q.items.find(t=>t.state==="running").language)
         calls.push([route,cursor])
         const mode = fail(route, cursor, q)
+        if (mode === "media") throw Object.assign(Error("音频解码失败"), {code:"SCRIBE_MEDIA"})
         if (mode === "stall") return {nextMs:cursor, eof:false, cues:[]}
         if (mode) throw Error("predict failed")
         return {nextMs:cursor+2000,eof:cursor>0,cues:[{text:cursor?"Second.":"First.",startMs:cursor,endMs:cursor+1000}]}
@@ -336,21 +397,35 @@ console.log("PASS sandbox storage, unchanged snapshots, linked paths, partial fa
     q.items = [ready()]
     return {q,calls,saved,t:q.items[0]}
   }
-  for (const [lang,model,expected] of [["auto","auto","bilingual-v2"],["en","auto","parakeet-v2"],["zh","auto","sensevoice"],["auto","sensevoice","sensevoice"],["auto","base","base"]]) {
+  for (const [lang,model,expected] of [["auto","auto","sensevoice"],["en","auto",v2],["zh","auto","sensevoice"],["auto",v2,v2],["auto","base","base"]]) {
     const a = queue(); a.t.language=lang; a.t.model=model; await a.q.run()
     assert.deepEqual(a.calls,[[expected,0],[expected,2000],"released"])
+    assert.equal(a.t.language,expected===v2 ? "en" : "zh")
   }
-  const builtin = queue(); builtin.t.language="auto";builtin.q.installed=["sensevoice","parakeet-v2"];await builtin.q.run()
-  assert.equal(builtin.t.actual,"bilingual-v2");assert.equal(builtin.t.state,"done")
-  const legacyBase = queue(); legacyBase.t.language="auto";legacyBase.q.installed=["base","sensevoice"];await legacyBase.q.run()
-  assert.equal(legacyBase.t.actual,"bilingual-base");assert.equal(legacyBase.t.state,"done")
-  const old=queue(); Object.assign(old.t,{language:"auto",actual:"sensevoice",cursor:2000});await old.q.run()
-  assert.deepEqual(old.calls,[["sensevoice",2000],"released"])
-  const lost=queue(); Object.assign(lost.t,{language:"auto",actual:"bilingual-v2",cursor:2000});lost.q.installed=["base","sensevoice"];await lost.q.run()
-  assert.equal(lost.t.state,"error");assert.equal(lost.t.cursor,2000);assert.match(lost.t.error,/恢复/)
-  const back=queue(k=>k==="bilingual-v2");back.q.installed=["sensevoice",v2];back.t.language="auto";await back.q.run()
-  assert.deepEqual(back.calls,[["bilingual-v2",0],"released",["sensevoice",0],["sensevoice",2000],"released"])
-  assert.equal(back.t.actual,"sensevoice")
+  for (const [actual,track,route] of [["bilingual-base",1,"sensevoice"],["bilingual-v2",4,v2],["sensevoice",4,v2]]) {
+    const old = queue(); old.q.installed = firstInstall
+    Object.assign(old.t,{language:"auto",tracks,track,actual,cursor:2000,cues:[{text:"已完成",startMs:0,endMs:1000}]})
+    await old.q.run()
+    assert.deepEqual(old.calls,[[route,2000],"released"])
+    assert.equal(old.t.cues[0].text,"已完成");assert.equal(old.t.state,"done")
+  }
+  const lost=queue(); Object.assign(lost.t,{language:"en",actual:v2,cursor:2000});lost.q.installed=["base","sensevoice"];await lost.q.run()
+  assert.equal(lost.t.state,"error");assert.equal(lost.t.cursor,2000);assert.match(lost.t.error,/安装/)
+  const back=queue(k=>k===v2);await back.q.run()
+  assert.deepEqual(back.calls,[[v2,0],"released",["base",0],["base",2000],"released"])
+  assert.equal(back.t.actual,"base")
+  for (const [run,route] of [[queue,v2],[enabled,fast]]) {
+    const failed = run((_,pos) => pos ? "media" : false); await failed.q.run()
+    assert.deepEqual(failed.calls,[[route,0],[route,2000],"released"])
+    assert.equal(failed.t.cursor,2000); assert.equal(failed.t.actual,v2)
+    assert.equal(failed.t.error,"音频解码失败"); assert.equal(failed.t.state,"error")
+    assert.ok(!failed.t.fallback && !failed.t.v2Retry)
+  }
+  const legacy=queue()
+  Object.assign(legacy.t,{cursor:2000,actual:"base",fallback:"parakeet-v2 失败，当前片段改用 Whisper Base：Decode audio: Invalid data found when processing input"})
+  await legacy.q.run(); assert.deepEqual(legacy.calls,[[v2,2000],"released"])
+  assert.equal(legacy.t.fallback,""); assert.equal(legacy.t.state,"done")
+  console.log("PASS media errors preserve progress without model fallback, including legacy retries")
   console.log("PASS language routing, explicit selection, existing tasks, missing models and same-window fallback")
   const plain = queue()
   assert.equal(plain.q.useX90,false)
@@ -413,13 +488,19 @@ console.log("PASS sandbox storage, unchanged snapshots, linked paths, partial fa
     }
   }
   const driver = {
-    async inspectFile(fd) { return fd === 7 ? {fingerprint:broken?"bad":"wav",tracks:[{index:0}]} : {fingerprint:original,tracks} },
+    async inspectFile(fd) { return fd === 7 ? {fingerprint:broken?"bad":"wav",tracks:[{index:0}]} : {fingerprint:original,tracks,container:"mov"} },
     async cacheAudio(fd,track,p) { assert.equal(fd,3); assert.match(p,/[.]part[.]wav$/); cached.push(track); disk.set(p,64044) },
     async recognize(fd,track,cursor) { routes.push([fd,track,cursor]); return {nextMs:2000,eof:true,cues:[]} }
   }
   const q = makeLibrary({},driver,fs,null,null,Task,selectTrack,preferredTrack,["base"],choose,commit,{getFreeSize:async()=>free})
   q.ctx = ctx; q.replayDir = ctx.filesDir+"/replay"; q.installed=["base"]; q.save=()=>{}
-  const keep = await q.add("/video.mp4")
+  await assert.rejects(q.add("/bad.exe"),/不支持/)
+  await assert.rejects(q.add("/fake.wav"),/与后缀不符/)
+  assert.equal(q.items.length,0)
+  const keep = await q.add("/ok.MP4")
+  await assert.rejects(q.add("/bad.exe",keep),/不支持/)
+  await assert.rejects(q.add("/fake.wav",keep),/与后缀不符/)
+  assert.equal(keep.uri,"/ok.MP4");assert.equal(q.items.length,1)
   assert.deepEqual(cached,[4]); assert.equal(keep.replayBytes,64044)
   assert.equal((await q.source(keep,true)).track,0)
   await q.process(keep); assert.deepEqual(routes.pop(),[3,4,0]); assert.equal(disk.size,1)
@@ -444,7 +525,7 @@ console.log("PASS sandbox storage, unchanged snapshots, linked paths, partial fa
   let selected=[], picks=0, installs=0, closed=0, free=2**31
   const installed=new Set(["sensevoice","parakeet-v2"])
   const picker={ DocumentSelectOptions:class {}, DocumentViewPicker:class {
-    async select(o){picks++; assert.ok(o.fileSuffixFilters[0].endsWith(".sjmodel")); assert.equal(o.maxSelectNumber,8); return selected}
+    async select(o){picks++; assert.equal(o.fileSuffixFilters.length,1); assert.ok(o.fileSuffixFilters[0].endsWith(".sjmodel")); assert.equal(o.maxSelectNumber,8); return selected}
   }}
   const uris={FileUri:class {constructor(s){if(s==="bad-uri")throw Error("失效");this.name=s}}}
   const fs={OpenMode:{READ_ONLY:0},async open(s,mode){assert.equal(mode,0);return {fd:s}},statSync(){return {size:375485327}},closeSync(){closed++}}
@@ -470,9 +551,12 @@ console.log("PASS sandbox storage, unchanged snapshots, linked paths, partial fa
 {
   const source = readFileSync(resolve(root,'entry/src/main/ets/core/ModelCenter.ets'),'utf8')
     .replace(/^import .*$/gm,'').replace(/^export /gm,'')
-  const factory = stripTypeScriptTypes(`export function make(Task, modelName, formatBytes) {\n${source}\nreturn {modelOrder,builtIn,sizeOf,modelHint,modelSourceHint,deletionBlock}\n}`)
+  const factory = stripTypeScriptTypes(`export function make(Task, modelOption, formatBytes) {\n${source}\nreturn {modelOrder,modelFile,titleOf,builtIn,sizeOf,modelHint,modelSourceHint,deletionBlock}\n}`)
   const make = (await import('data:text/javascript;base64,' + Buffer.from(factory).toString('base64'))).make
-  const m = make(null, k => k, () => 'x')
+  const m = make(null, modelOption, () => "x")
+  for (const kind of transcript.kinds) assert.equal(m.titleOf(kind),modelOption(kind))
+  assert.equal(m.modelFile("base","silero_vad.onnx",false),true)
+  assert.equal(m.modelFile("small","silero_vad.onnx",false),false)
   assert.equal(m.builtIn('sensevoice'), true); assert.equal(m.builtIn('parakeet-v2'), true)
   for (const k of ['base','small','parakeet-ultra','firered-ctc','qwen3-06','x90-v2']) assert.equal(m.builtIn(k), false)
   assert.deepEqual(m.modelOrder.slice(0,2), ['sensevoice','parakeet-v2'])
@@ -491,6 +575,31 @@ console.log("PASS sandbox storage, unchanged snapshots, linked paths, partial fa
   const local = raw('entry/src/main/ets/core/Privacy.ets')
   const hosted = raw('scripts/hosted/HostedPrivacy.ets')
   const build = raw('scripts/build.ps1')
+  const gate = raw("scripts/hosted/PrivacyStart.ets")
+  const ability = raw("entry/src/main/ets/entryability/EntryAbility.ets")
+  assert.ok(ability.includes("stage.loadContent(startPage)"))
+  assert.ok(local.includes("startPage: string = 'pages/Index'"))
+  assert.ok(hosted.includes("startPage: string = 'pages/PrivacyStart'"))
+  assert.match(gate, /usual[.]event[.]PRIVACY_STATE_CHANGED/)
+  assert.match(gate, /commonEventManager[.]unsubscribe/)
+  assert.doesNotMatch(gate + hosted, /requestAppPrivacyConsent|AlertDialog|CustomDialog|libscribe[.]so|library[.]init/)
+  assert.ok(gate.indexOf("if (!hasPrivacyConsent())") >= 0 && gate.indexOf("if (!hasPrivacyConsent())") < gate.indexOf("replaceUrl"))
+  assert.doesNotMatch(raw("entry/src/main/module.json5"), /appgallery_privacy_/)
+  assert.ok(build.includes("if ($Mode -eq 'debug')") && build.includes("appgallery_privacy_hosted"))
+  const gateBody = stripTypeScriptTypes([
+    "export function check(privacyManager) {",
+    hosted.replace(/^import .*$/gm, "").replace(/^export /gm, ""),
+    "return hasPrivacyConsent() }"
+  ].join("\n"))
+  const {check} = await import("data:text/javascript;base64,"+Buffer.from(gateBody).toString("base64"))
+  const manager = {AppPrivacyType:{PRIVACY_AGREEMENT:1},AppPrivacyResultType:{FULL_MODE_AGREED:1}}
+  const policy = {type:1,result:1}, terms = {type:2,result:1}
+  for (const rows of [[], [terms], [{type:1,result:0}], [{type:1,result:2}], [policy,{type:2,result:0}], [policy,{type:2,result:2}]]) {
+    assert.equal(check({...manager,getAppPrivacyResult:()=>rows}), false)
+  }
+  assert.equal(check({...manager,getAppPrivacyResult(){throw Error("1006700003")}}),false)
+  assert.equal(check({...manager,getAppPrivacyResult:()=>[policy,terms]}),true)
+  assert.equal(check({...manager,getAppPrivacyResult:()=>[policy]}),true)
   const agreement = raw('entry/src/main/resources/rawfile/agreement.txt')
   const privacy = raw('entry/src/main/resources/rawfile/privacy.txt')
   assert.match(local, /agreement\.txt/)

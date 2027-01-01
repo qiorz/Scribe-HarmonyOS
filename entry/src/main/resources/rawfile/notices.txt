@@ -3,7 +3,7 @@
 模型来源与转换：k2-fsa / sherpa-onnx，https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models 。本应用选取转换后的组件、重命名或拼接为离线包，安装时原样恢复并校验。
 
 OpenAI Whisper Base / Small（ONNX INT8），MIT，https://github.com/openai/whisper
-Silero VAD（ONNX，仅 Whisper Base 包内使用），MIT，https://github.com/snakers4/silero-vad
+Silero VAD（ONNX，独立内置的语音检测组件），MIT，https://github.com/snakers4/silero-vad
 
 SenseVoiceSmall，作者为阿里巴巴集团 FunAudioLLM / FunASR 团队。
 原始模型：https://huggingface.co/FunAudioLLM/SenseVoiceSmall

@@ -4,35 +4,44 @@ import type { Subtitle } from './Layout'
 
 export const kinds: string[] = ['base', 'sensevoice', 'parakeet-ultra', 'parakeet-v2', 'firered-ctc', 'qwen3-06', 'small']
 export const labels: string[] = ['Whisper Base', 'SenseVoice Small', 'Parakeet Ultra', 'Parakeet V2', 'FireRedASR2 CTC', 'Qwen3-ASR 0.6B', 'Whisper Small']
-export const roles: string[] = ['可选 · 多语言', '内置 · 中文优先', '可选 · 英语另一版本', '内置 · 纯英语', '可选 · 中文增强', '可选 · 中英混合', '可选 · 多语言对照']
-export const langs: string[] = ['auto', 'en', 'zh']
-export const langNames: string[] = ['自动 / 中英混合', '英语', '中文']
+export const langs: string[] = ['zh', 'en']
+export const langNames: string[] = ['中文', '英文']
 
 export function modelName(kind: string): string {
+  // Keep completed jobs from older releases readable. Never select these routes for new work.
   if (kind === 'bilingual-base') return '中英分段 · SenseVoice + Base'
   if (kind === 'bilingual-v2') return '中英分段 · SenseVoice + V2'
   return kind === 'auto' ? '智能选择' : labels[kinds.indexOf(kind)] || kind
 }
 
+// Language policy for this app, not a list of every language the upstream model supports.
+function fixedLanguage(kind: string): string {
+  if (kind === 'parakeet-v2' || kind === 'parakeet-ultra') return 'en'
+  if (kind === 'sensevoice' || kind === 'firered-ctc') return 'zh'
+  return ''
+}
+
+export function modelOption(kind: string): string {
+  if (kind === 'auto') return '智能选择（按所选语言）'
+  const language = fixedLanguage(kind)
+  const hint = language ? langNames[langs.indexOf(language)] : '中文、英文'
+  return modelName(kind) + '（' + hint + '）'
+}
+
 export function preferredTrack(tracks: AudioTrack[]): number {
   if (tracks.length === 1) return tracks[0].index
-  const english = tracks.filter((t: AudioTrack) => /^(en|eng|english)([-_ ]|$)/i.test(t.language))
+  const english = tracks.filter((t: AudioTrack) => trackLanguage(t) === 'en')
   return english.length === 1 ? english[0].index : -1
 }
 
 export function trackLanguage(t: AudioTrack): string {
   if (/^(eng|en|english)([-_ ]|$)/i.test(t.language)) return 'en'
-  if (/^(chi|zho|zh|cmn|chinese)([-_ ]|$)/i.test(t.language)) return 'zh'
-  return 'auto'
+  return 'zh'
 }
 
 export function choose(language: string, installed: string[]): string {
-  // Composite routes are internal queue state, not importable model IDs.
-  if (language === 'auto' && installed.includes('sensevoice') && installed.includes('parakeet-v2')) return 'bilingual-v2'
-  if (language === 'auto' && installed.includes('sensevoice') && installed.includes('base')) return 'bilingual-base'
-  let candidates: string[] = ['sensevoice', 'qwen3-06', 'small', 'base']
-  if (language === 'en') candidates = ['parakeet-v2', 'parakeet-ultra', 'small', 'base']
-  if (language === 'zh') candidates = ['sensevoice', 'firered-ctc', 'qwen3-06', 'small', 'base']
+  const candidates: string[] = language === 'en' ? ['parakeet-v2', 'parakeet-ultra', 'small', 'base', 'qwen3-06'] :
+    ['sensevoice', 'firered-ctc', 'qwen3-06', 'small', 'base']
   return candidates.find((s: string) => installed.includes(s)) ?? 'base'
 }
 
@@ -43,7 +52,7 @@ export class Task {
   fingerprint: string = ''
   tracks: AudioTrack[] = []
   track: number = -1
-  language: string = 'auto'
+  language: string = 'zh'
   model: string = 'auto'
   actual: string = ''
   state: string = 'ready'
@@ -72,16 +81,50 @@ export function rowsFor(t: Task): Subtitle[] {
   return groupCues(t.cues, t.wordTarget ?? 0)
 }
 
-export function selectTrack(t: Task, index: number): void {
-  if (t.cursor > 0) throw new Error('切换音轨需新建任务')
+// Legacy records may contain an implicit language or the retired two-pass engine.
+// Keep the cursor and subtitles; only change how the next window will be decoded.
+export function normalizeTaskLanguage(t: Task): void {
+  if (t.state === 'done') return
+  if (!langs.includes(t.language)) {
+    const track = t.tracks.find((a: AudioTrack) => a.index === t.track)
+    t.language = track ? trackLanguage(track) : 'zh'
+  }
+  t.language = fixedLanguage(t.model) || t.language
+  const actualLanguage = fixedLanguage(t.actual)
+  // Earlier versions persisted a model fallback even when decoding failed before inference.
+  const decodeFallback = /：(Decode audio|Send audio packet|Read media packet|Read media input): /.test(t.fallback)
+  if (decodeFallback || t.actual === 'bilingual-v2' || t.actual === 'bilingual-base' ||
+    (actualLanguage && actualLanguage !== t.language)) {
+    resetRoute(t)
+  }
+}
+
+function resetRoute(t: Task): void {
   t.actual = ''
   t.fallback = ''
   t.v2Retry = false
+}
+
+export function selectModel(t: Task, kind: string): void {
+  t.model = kind
+  t.language = fixedLanguage(kind) || t.language
+  resetRoute(t)
+}
+
+export function selectLanguage(t: Task, language: string): void {
+  t.language = language
+  const fixed = fixedLanguage(t.model)
+  if (fixed && fixed !== language) t.model = 'auto'
+  resetRoute(t)
+}
+
+export function selectTrack(t: Task, index: number): void {
+  if (t.cursor > 0) throw new Error('切换音轨需新建任务')
   t.track = index
   const current = t.tracks.find((a: AudioTrack) => a.index === index)
   t.duration = current?.durationMs ?? 0
   t.state = current ? 'ready' : 'track'
-  t.language = current ? trackLanguage(current) : 'auto'
+  selectLanguage(t, current ? trackLanguage(current) : 'zh')
 }
 
 export function commit(t: Task, block: Chunk, elapsed: number): void {
